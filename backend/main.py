@@ -1,0 +1,226 @@
+from fastapi import FastAPI, Depends, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from sqlalchemy import create_engine, String, Integer, Float, Text, ForeignKey, select, func
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, Session
+from pydantic import BaseModel
+from pathlib import Path
+from datetime import datetime, date
+import csv, io, json, os, hmac, hashlib, base64, secrets, time
+import requests
+from dotenv import load_dotenv
+GIGA_BASE='https://openapi.gigab2b.com'
+ROOT=Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / '.env')
+GIGA_ENV=os.getenv('GIGA_ENV','production').strip().lower()
+GIGA_BASE='https://openapi-sandbox.gigab2b.com' if GIGA_ENV=='sandbox' else 'https://openapi.gigab2b.com'
+GIGA_ID=(os.getenv('GIGA_TEST_CLIENT_ID','') if GIGA_ENV=='sandbox' else os.getenv('GIGA_CLIENT_ID','')).strip()
+GIGA_SECRET=(os.getenv('GIGA_TEST_CLIENT_SECRET','') if GIGA_ENV=='sandbox' else os.getenv('GIGA_CLIENT_SECRET','')).strip()
+engine=create_engine(f"sqlite:///{ROOT/'data.db'}", connect_args={"check_same_thread":False})
+SessionLocal=sessionmaker(engine, expire_on_commit=False)
+class Base(DeclarativeBase): pass
+def giga_post(path:str,payload:dict):
+ if not GIGA_ID or not GIGA_SECRET: raise HTTPException(503,'GIGA API 凭据未配置')
+ ts=str(int(time.time()*1000)); nonce=''.join(secrets.choice('0123456789') for _ in range(10))
+ full_path='/b2b-overseas-api/v1'+path
+ msg=f'{GIGA_ID}&{full_path}&{ts}&{nonce}'.encode(); key=f'{GIGA_ID}&{GIGA_SECRET}&{nonce}'.encode()
+ sign=base64.b64encode(hmac.new(key,msg,hashlib.sha256).hexdigest().encode()).decode()
+ try:
+  r=requests.post(GIGA_BASE+('/b2b-overseas-api/v1'+path),json=payload,headers={'client-id':GIGA_ID,'timestamp':ts,'nonce':nonce,'sign':sign,'Content-Type':'application/json'},timeout=45); result=r.json()
+  if r.status_code >= 400: raise HTTPException(502,detail={'message':'GIGA HTTP 错误','status':r.status_code,'body':result})
+ except requests.RequestException as e: raise HTTPException(502,detail={'message':'连接 GIGA 失败','error':str(e)})
+ if result.get('success') is False or str(result.get('code')) not in ('200','0','None'): raise HTTPException(502,detail={'message':'GIGA 业务错误','body':result})
+ return result.get('data',result)
+class Product(Base):
+ __tablename__='products'
+ id:Mapped[int]=mapped_column(primary_key=True); sku:Mapped[str]=mapped_column(String,unique=True,index=True); name:Mapped[str]=mapped_column(String); stock:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True); status:Mapped[str]=mapped_column(String,default='监控中'); updated:Mapped[str]=mapped_column(String,default=''); category:Mapped[str]=mapped_column(String,default='待分类',index=True); category_path:Mapped[str]=mapped_column(Text,default=''); seller:Mapped[str]=mapped_column(String,default=''); inventory_json:Mapped[str]=mapped_column(Text,default='{}')
+class InventorySnapshot(Base):
+ __tablename__='inventory_snapshots'
+ id:Mapped[int]=mapped_column(primary_key=True); product_id:Mapped[int]=mapped_column(ForeignKey('products.id'),index=True); captured_at:Mapped[str]=mapped_column(String,index=True); available:Mapped[int|None]=mapped_column(Integer,nullable=True); estimated:Mapped[int|None]=mapped_column(Integer,nullable=True); seller_available:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True)
+class Listing(Base):
+ __tablename__='listings'
+ id:Mapped[int]=mapped_column(primary_key=True); product_id:Mapped[int]=mapped_column(ForeignKey('products.id')); title:Mapped[str]=mapped_column(String,default=''); highlights:Mapped[str]=mapped_column(Text,default='[]'); copy:Mapped[str]=mapped_column(Text,default=''); bullets:Mapped[str]=mapped_column(Text,default='[]'); status:Mapped[str]=mapped_column(String,default='待审核')
+class Task(Base):
+ __tablename__='tasks'
+ id:Mapped[int]=mapped_column(primary_key=True); name:Mapped[str]=mapped_column(String); source:Mapped[str]=mapped_column(String); status:Mapped[str]=mapped_column(String,default='待配置'); schedule:Mapped[str]=mapped_column(String,default='每天 02:00')
+Base.metadata.create_all(engine)
+from sqlalchemy import inspect, text
+with engine.begin() as conn:
+ cols={c['name'] for c in inspect(engine).get_columns('products')}
+ for name,typ,default in [('category','VARCHAR','"待分类"'),('category_path','TEXT','""'),('seller','VARCHAR','""'),('inventory_json','TEXT','"{}"')]:
+  if name not in cols: conn.execute(text(f'ALTER TABLE products ADD COLUMN {name} {typ} NOT NULL DEFAULT {default}'))
+def db():
+ s=SessionLocal()
+ try: yield s
+ finally: s.close()
+app=FastAPI(title='选品上架系统 API',version='0.1.0')
+app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
+class ListingEdit(BaseModel): title:str; highlights:list[str]; copy:str; bullets:list[str]
+@app.get('/api/health')
+def health(): return {'ok':True,'time':datetime.now().isoformat(timespec='seconds')}
+@app.post('/api/import/giga')
+def import_giga(s:Session=Depends(db)):
+ path=ROOT/'GIGA_收藏夹产品库存.csv'
+ if not path.exists(): raise HTTPException(404,'未找到工作区库存样本')
+ count=0
+ with path.open(encoding='utf-8-sig',newline='') as f:
+  for row in csv.DictReader(f):
+   sku=row.get('SKU','').strip()
+   if not sku: continue
+   try: stock=int(row.get('Buyer可用库存') or 0)
+   except ValueError: stock=None
+   p=s.scalar(select(Product).where(Product.sku==sku))
+   if not p: p=Product(sku=sku,name=row.get('产品名称',''),stock=stock,updated=row.get('产品更新时间','')); s.add(p); count+=1
+   else: p.name=row.get('产品名称',''); p.stock=stock; p.updated=row.get('产品更新时间','')
+  s.commit()
+ return {'imported':count,'total':s.scalar(select(func.count()).select_from(Product))}
+@app.get('/api/overview-old')
+def overview(s:Session=Depends(db)):
+ total=s.scalar(select(func.count()).select_from(Product)) or 0
+ low=s.scalar(select(func.count()).select_from(Product).where(Product.stock<20)) or 0
+ pend=s.scalar(select(func.count()).select_from(Listing).where(Listing.status=='待审核')) or 0
+ return {'products':total,'low_stock':low,'pending_listings':pend,'tasks':s.scalars(select(Task)).all()}
+@app.get('/api/products-old')
+def products(q:str='',page:int=1,size:int=20,s:Session=Depends(db)):
+ stmt=select(Product)
+ if q: stmt=stmt.where((Product.sku.contains(q))|(Product.name.contains(q)))
+ total=s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+ rows=s.scalars(stmt.order_by(Product.id).offset((page-1)*size).limit(size)).all()
+ return {'items':[{'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'price':p.price,'status':p.status,'updated':p.updated} for p in rows],'total':total}
+@app.get('/api/listings')
+def listings(s:Session=Depends(db)):
+ return [{'id':l.id,'product_id':l.product_id,'sku':s.get(Product,l.product_id).sku,'name':s.get(Product,l.product_id).name,'title':l.title,'highlights':json.loads(l.highlights),'copy':l.copy,'bullets':json.loads(l.bullets),'status':l.status} for l in s.scalars(select(Listing)).all()]
+@app.post('/api/listings/{lid}/generate')
+def generate(lid:int,s:Session=Depends(db)):
+ l=s.get(Listing,lid)
+ if not l: raise HTTPException(404,'Listing不存在')
+ p=s.get(Product,l.product_id); l.title=(p.name[:115]+' | Cuschoice')[:120]; l.highlights=json.dumps(['Designed for everyday bathroom use','Thoughtful storage for a cleaner space','Durable construction with a refined finish']); l.copy=f"Refresh your bathroom with the {p.name}. Designed to combine practical storage with a clean, versatile look. Review product specifications before publishing."; l.bullets=json.dumps(['Practical design for bathroom spaces','Storage focused layout','Versatile style for bathroom updates','Review dimensions before purchase','Refer to included product specifications','Designed for daily use','Coordinate with your bathroom décor','Cuschoice product']); l.status='待审核'; s.commit(); return {'ok':True}
+@app.put('/api/listings/{lid}')
+def edit(lid:int,data:ListingEdit,s:Session=Depends(db)):
+ l=s.get(Listing,lid)
+ if not l: raise HTTPException(404,'Listing不存在')
+ l.title=data.title; l.highlights=json.dumps(data.highlights,ensure_ascii=False); l.copy=data.copy; l.bullets=json.dumps(data.bullets,ensure_ascii=False); s.commit(); return {'ok':True}
+@app.post('/api/listings/{lid}/review')
+def review(lid:int,approved:bool,s:Session=Depends(db)):
+ l=s.get(Listing,lid)
+ if not l: raise HTTPException(404,'Listing不存在')
+ l.status='已通过' if approved else '退回修改'; s.commit(); return {'status':l.status}
+@app.get('/api/export/listings.csv')
+def export_listings(s:Session=Depends(db)):
+ out=io.StringIO(); w=csv.writer(out); w.writerow(['Shop SKU','Product Name','Product Title','Highlights','Description','Bullet Points','Review Status'])
+ for l in s.scalars(select(Listing).where(Listing.status=='已通过')).all():
+  p=s.get(Product,l.product_id); w.writerow([p.sku,p.name,l.title,' | '.join(json.loads(l.highlights)),l.copy,' | '.join(json.loads(l.bullets)),l.status])
+ return StreamingResponse(iter([out.getvalue().encode('utf-8-sig')]),media_type='text/csv',headers={'Content-Disposition':'attachment; filename=listings-approved.csv'})
+@app.post('/api/tasks')
+def create_task(data:dict,s:Session=Depends(db)):
+ t=Task(name=data.get('name','新任务'),source=data.get('source','手动'),status='待配置',schedule=data.get('schedule','每天 02:00')); s.add(t); s.commit(); return {'id':t.id}
+@app.get('/api/suppliers')
+def suppliers(s:Session=Depends(db)):
+ return [{'name':'供应商数据待同步','tier':'—','index':'—','return_rate':'—','stock_value':'—','note':'当前工作区仅含 GIGA 收藏夹库存样本'}]
+@app.get('/api/recommendations')
+def recommendations(): return []
+@app.post('/api/selection/run')
+def run_selection(): return {'items':[],'message':'需要动销快照和 GIGA 产品主数据后才能计算匹配。'}
+@app.post('/api/listings')
+def create_listing(data:dict,s:Session=Depends(db)):
+ p=s.get(Product,data.get('product_id'))
+ if not p: raise HTTPException(404,'产品不存在')
+ l=s.scalar(select(Listing).where(Listing.product_id==p.id))
+ if not l: l=Listing(product_id=p.id); s.add(l); s.commit()
+ return {'id':l.id}
+
+import os, hmac, hashlib, base64, secrets, time, requests
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent.parent/'.env')
+GIGA_ID=(os.getenv('GIGA_TEST_CLIENT_ID','') if GIGA_ENV=='sandbox' else os.getenv('GIGA_CLIENT_ID','')).strip()
+GIGA_SECRET=(os.getenv('GIGA_TEST_CLIENT_SECRET','') if GIGA_ENV=='sandbox' else os.getenv('GIGA_CLIENT_SECRET','')).strip()
+GIGA_BASE='https://openapi-sandbox.gigab2b.com' if GIGA_ENV=='sandbox' else 'https://openapi.gigab2b.com'
+def giga_status(): return {'configured':bool(GIGA_ID and GIGA_SECRET),'environment':'production'}
+def giga_status(): return {'configured':bool(GIGA_ID and GIGA_SECRET),'environment':GIGA_ENV}
+def giga_test():
+ data=giga_post('/buyer/product/skus/v1',{'page':1,'pageSize':1000})
+ return {'ok':True,'keys':list(data.keys()) if isinstance(data,dict) else [],'sample_count':len(data.get('list',data.get('records',[]))) if isinstance(data,dict) else len(data) if isinstance(data,list) else 0}
+@app.post('/api/giga/sync')
+def giga_sync(s:Session=Depends(db)):
+ data=giga_post('/buyer/product/skus/v1',{'page':1,'pageSize':5000})
+ rows=data.get('list',data.get('records',data.get('data',[]))) if isinstance(data,dict) else data
+ added=0
+ for row in rows or []:
+  sku=str(row.get('sku') or '').strip()
+  if not sku: continue
+  p=s.scalar(select(Product).where(Product.sku==sku))
+  if not p: p=Product(sku=sku,name=str(row.get('productName') or row.get('name') or ''),updated=str(row.get('updateTime') or '')); s.add(p); added+=1
+  else: p.name=str(row.get('productName') or row.get('name') or p.name); p.updated=str(row.get('updateTime') or p.updated)
+ s.commit()
+ return {'received':len(rows or []),'added':added,'note':'下一步须按 SKU 分批同步库存与价格。'}
+
+
+
+
+
+
+
+
+@app.get('/api/giga/status')
+def giga_status():
+ return {'configured':bool(GIGA_ID and GIGA_SECRET),'environment':GIGA_ENV,'base_url':GIGA_BASE}
+@app.post('/api/giga/test')
+def giga_test():
+ try:
+  data=giga_post('/buyer/product/skus/v1',{'page':1,'pageSize':1000})
+  return {'ok':True,'environment':GIGA_ENV,'data':data}
+ except HTTPException as e:
+  raise e
+@app.get('/api/categories')
+def get_categories(s:Session=Depends(db)):
+ rows=s.execute(select(Product.category,func.count(Product.id)).group_by(Product.category).order_by(func.count(Product.id).desc())).all()
+ return [{'name':name or '待分类','count':count} for name,count in rows]
+@app.get('/api/overview')
+def overview(s:Session=Depends(db)):
+ total=s.scalar(select(func.count()).select_from(Product)) or 0
+ low=s.scalar(select(func.count()).select_from(Product).where(Product.stock<20)) or 0
+ pending=s.scalar(select(func.count()).select_from(Listing).where(Listing.status=='待审核')) or 0
+ cats=[{'name':n or '待分类','count':c} for n,c in s.execute(select(Product.category,func.count(Product.id)).group_by(Product.category).order_by(func.count(Product.id).desc())).all()]
+ return {'products':total,'low_stock':low,'pending_listings':pending,'categories':cats,'environment':GIGA_ENV}
+@app.get('/api/products')
+def products(q:str='',category:str='',page:int=1,size:int=50,s:Session=Depends(db)):
+ stmt=select(Product)
+ if q: stmt=stmt.where((Product.sku.contains(q))|(Product.name.contains(q)))
+ if category: stmt=stmt.where(Product.category==category)
+ total=s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+ rows=s.scalars(stmt.order_by(Product.name).offset((page-1)*size).limit(min(size,500))).all()
+ return {'items':[{'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'price':p.price,'status':p.status,'updated':p.updated,'category':p.category,'category_path':p.category_path,'seller':p.seller} for p in rows],'total':total,'page':page}
+@app.post('/api/giga/sync/full')
+def giga_sync_full(s:Session=Depends(db)):
+ first=giga_post('/buyer/product/skus/v1',{'page':1,'pageSize':5000}); pageinfo=first.get('pageInfo',{}); allrows=list(first.get('records',[]))
+ for page in range(2,int(pageinfo.get('totalPage',1))+1): allrows.extend(giga_post('/buyer/product/skus/v1',{'page':page,'pageSize':5000}).get('records',[]))
+ now=datetime.now().isoformat(timespec='seconds'); bysku={}
+ for row in allrows:
+  sku=str(row.get('sku') or '').strip()
+  if sku:
+   p=s.scalar(select(Product).where(Product.sku==sku))
+   if not p: p=Product(sku=sku,name=row.get('productName') or '',updated=row.get('updateTime') or ''); s.add(p)
+   else: p.name=row.get('productName') or p.name; p.updated=row.get('updateTime') or p.updated
+   bysku[sku]=p
+ s.flush(); skus=list(bysku)
+ errors=[]; batches=[skus[i:i+200] for i in range(0,len(skus),200)]
+ for batch in batches:
+  details=[]; inventories=[]; prices=[]
+  for path,payload,target in [('/buyer/product/detailInfo/v1',{'skus':batch},details),('/buyer/inventory/quantity/v2',{'skus':batch},inventories),('/buyer/product/price/v1',{'skus':batch},prices)]:
+   try:
+    got=giga_post(path,payload); target.extend(got if isinstance(got,list) else got.get('records',[]))
+   except HTTPException as e: errors.append({'path':path,'detail':e.detail})
+  dm={str(x.get('sku')):x for x in details}; im={str(x.get('sku')):x for x in inventories}; pm={str(x.get('sku')):x for x in prices}
+  for sku in batch:
+   p=bysku[sku]; d=dm.get(sku,{}); inv=im.get(sku,{}); buyer=inv.get('buyerInventoryInfo') or {}; sellerinv=inv.get('sellerInventoryInfo') or {}; price=pm.get(sku,{})
+   cp=d.get('categoryPath') or d.get('categoryName') or d.get('category') or ''
+   if isinstance(cp,list): cp=' / '.join(str(x.get('name') if isinstance(x,dict) else x) for x in cp)
+   p.category_path=str(cp); p.category=str(cp).split('/')[-1].strip() if cp else '待分类'; p.seller=(d.get('sellerInfo') or price.get('sellerInfo') or {}).get('sellerStore','')
+   available=buyer.get('totalBuyerAvailableInventory'); estimated=buyer.get('buyerEstimatedInventory'); seller_available=sellerinv.get('sellerAvailableInventory')
+   p.stock=available if available is not None else seller_available
+   p.price=price.get('exclusivePrice') or price.get('promotionPrice') or price.get('discountedPrice') or price.get('price')
+   p.inventory_json=json.dumps(inv,ensure_ascii=False)
+   s.add(InventorySnapshot(product_id=p.id,captured_at=now,available=available,estimated=estimated,seller_available=seller_available,price=p.price))
+ s.commit()
+ return {'environment':GIGA_ENV,'total_favorites':len(skus),'synced':len(skus),'categories':len({p.category for p in bysku.values()}),'stock_updated':sum(p.stock is not None for p in bysku.values()),'prices_updated':sum(p.price is not None for p in bysku.values()),'snapshot_time':now,'errors':errors[:10]}
+
