@@ -383,6 +383,15 @@ def list_captures():
                            'url': r.url, 'items': items[:100], 'count': len(items), 'store_id': r.store_id, 'giga_category': r.giga_category})
         return result
 
+@router.delete('/captures/{capture_id}')
+def delete_capture(capture_id: int):
+    with SessionLocal() as db:
+        row = db.get(Capture, capture_id)
+        if not row: raise HTTPException(404, '采集记录不存在')
+        if row.status not in ('失败', '不完整'): raise HTTPException(409, '只能删除失败或不完整的采集记录')
+        db.delete(row); db.commit()
+        return {'ok': True}
+
 class CaptureCategoryUpdate(BaseModel):
     giga_category: str = Field(min_length=1)
 
