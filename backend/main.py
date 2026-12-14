@@ -41,6 +41,9 @@ def first_image(html:str)->str:
  try: parser.feed(html or '')
  except Exception: pass
  return parser.url
+def product_image(detail:dict)->str:
+ urls=detail.get('imageUrls') or []
+ return str(detail.get('mainImageUrl') or (urls[0] if urls else '') or first_image(detail.get('description','')))
 class Product(Base):
  __tablename__='products'
  id:Mapped[int]=mapped_column(primary_key=True); sku:Mapped[str]=mapped_column(String,unique=True,index=True); name:Mapped[str]=mapped_column(String); stock:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True); status:Mapped[str]=mapped_column(String,default='监控中'); updated:Mapped[str]=mapped_column(String,default=''); category:Mapped[str]=mapped_column(String,default='待分类',index=True); category_path:Mapped[str]=mapped_column(Text,default=''); seller:Mapped[str]=mapped_column(String,default=''); inventory_json:Mapped[str]=mapped_column(Text,default='{}'); buyer_available:Mapped[int|None]=mapped_column(Integer,nullable=True); buyer_estimated:Mapped[int|None]=mapped_column(Integer,nullable=True); seller_available:Mapped[int|None]=mapped_column(Integer,nullable=True); image_url:Mapped[str]=mapped_column(Text,default='')
@@ -202,14 +205,14 @@ def products(q:str='',category:str='',page:int=1,size:int=50,s:Session=Depends(d
  return {'items':[{'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'buyer_available':p.buyer_available,'buyer_estimated':p.buyer_estimated,'seller_available':p.seller_available,'price':p.price,'status':p.status,'updated':p.updated,'category':p.category,'category_path':p.category_path,'seller':p.seller,'image_url':p.image_url} for p in rows],'total':total,'page':page}
 @app.post('/api/giga/sync/images')
 def giga_sync_images(s:Session=Depends(db)):
- rows=s.scalars(select(Product).order_by(Product.id)).all(); updated=0; errors=[]
- for start in range(0,len(rows),100):
-  batch=rows[start:start+100]
+ rows=s.scalars(select(Product).where(Product.image_url=='').order_by(Product.id)).all(); updated=0; errors=[]
+ for start in range(0,len(rows),200):
+  batch=rows[start:start+200]
   try:
    details=giga_post('/buyer/product/detailInfo/v1',{'skus':[p.sku for p in batch]})
    bysku={str(x.get('sku')):x for x in (details if isinstance(details,list) else details.get('records',[]))}
    for p in batch:
-    url=first_image(bysku.get(p.sku,{}).get('description',''))
+    url=product_image(bysku.get(p.sku,{}))
     if url: p.image_url=url; updated+=1
    s.commit()
   except Exception as e:
@@ -241,7 +244,7 @@ def giga_sync_full(s:Session=Depends(db)):
    cp=d.get('categoryPath') or d.get('categoryName') or d.get('category') or ''
    if isinstance(cp,list): cp=' / '.join(str(x.get('name') if isinstance(x,dict) else x) for x in cp)
    p.category_path=str(cp); p.category=str(cp).split('>>')[-1].split('/')[-1].strip() if cp else '待分类'; p.seller=(d.get('sellerInfo') or price.get('sellerInfo') or {}).get('sellerStore','')
-   p.image_url=first_image(d.get('description','')) or p.image_url
+   p.image_url=product_image(d) or p.image_url
    available=buyer.get('totalBuyerAvailableInventory'); estimated=buyer.get('buyerEstimatedInventory'); seller_available=sellerinv.get('sellerAvailableInventory')
    p.buyer_available=available; p.buyer_estimated=estimated; p.seller_available=seller_available; p.stock=seller_available if seller_available is not None else available
    p.price=price.get('exclusivePrice') or price.get('promotionPrice') or price.get('discountedPrice') or price.get('price')
