@@ -8,7 +8,7 @@ import threading
 import time
 from urllib.parse import urlparse
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
@@ -31,6 +31,16 @@ class Capture(Base):
     error: Mapped[str] = mapped_column(Text, default='')
     data: Mapped[str] = mapped_column(Text, default='[]')
     url: Mapped[str] = mapped_column(Text, default='')
+
+class CollectionSchedule(Base):
+    __tablename__ = 'competitor_schedules'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    platform: Mapped[str] = mapped_column(String)
+    category: Mapped[str] = mapped_column(String)
+    next_run: Mapped[str] = mapped_column(String)
+    remaining_days: Mapped[int] = mapped_column(Integer)
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    last_message: Mapped[str] = mapped_column(Text, default='')
 
 Base.metadata.create_all(engine)
 with SessionLocal() as db:
@@ -70,6 +80,71 @@ CATEGORIES = {
     'with-tops': ('浴室柜（带台面）', 'https://www.homedepot.com/b/Bath-Bathroom-Vanities-Bathroom-Vanities-with-Tops/N-5yc1vZcfw5'),
     'without-tops': ('浴室柜（不带台面）', 'https://www.homedepot.com/b/Bath-Bathroom-Vanities-Bathroom-Vanities-without-Tops/N-5yc1vZcfv9'),
 }
+
+class ScheduleRequest(BaseModel):
+    platform: str = 'homedepot'
+    category: str
+    start_at: str
+    days: int = Field(ge=1, le=365)
+
+@router.get('/schedules')
+def list_schedules():
+    with SessionLocal() as db:
+        rows = db.scalars(select(CollectionSchedule).order_by(CollectionSchedule.id.desc())).all()
+        return [{'id': r.id, 'platform': r.platform, 'category': r.category, 'next_run': r.next_run,
+                 'remaining_days': r.remaining_days, 'enabled': bool(r.enabled), 'last_message': r.last_message} for r in rows]
+
+@router.post('/schedules')
+def create_schedule(req: ScheduleRequest):
+    if req.platform != 'homedepot' or req.category not in CATEGORIES: raise HTTPException(400, '不支持该平台或类目')
+    try: start = datetime.fromisoformat(req.start_at)
+    except ValueError: raise HTTPException(400, '开始时间格式无效')
+    if start.tzinfo is not None: raise HTTPException(400, '请使用本机时间')
+    if start <= datetime.now(): raise HTTPException(400, '开始时间必须晚于当前时间')
+    with SessionLocal() as db:
+        row = CollectionSchedule(platform=req.platform, category=req.category, next_run=start.isoformat(timespec='seconds'), remaining_days=req.days, enabled=1, last_message='等待执行')
+        db.add(row); db.commit(); db.refresh(row); return {'id': row.id}
+
+@router.post('/schedules/{schedule_id}/stop')
+def stop_schedule(schedule_id: int):
+    with SessionLocal() as db:
+        row = db.get(CollectionSchedule, schedule_id)
+        if not row: raise HTTPException(404, '计划不存在')
+        row.enabled = 0; row.last_message = '已停止；运行中的采集不会中断'; db.commit()
+        return {'ok': True}
+
+def schedule_tick():
+    with SessionLocal() as db:
+        now = datetime.now()
+        rows = db.scalars(select(CollectionSchedule).where(CollectionSchedule.enabled == 1).order_by(CollectionSchedule.next_run)).all()
+        for row in rows:
+            due = datetime.fromisoformat(row.next_run)
+            if due > now: continue
+            if now.date() > due.date():
+                missed = min((now.date() - due.date()).days, row.remaining_days)
+                row.remaining_days -= missed
+                due += timedelta(days=missed)
+                row.next_run = due.isoformat(timespec='seconds')
+                row.last_message = f'错过 {missed} 天，未补跑'
+                if row.remaining_days == 0: row.enabled = 0
+                db.commit()
+                if not row.enabled or due > now: continue
+            try:
+                result = create_category_run(CategoryRequest(category=row.category))
+            except HTTPException as exc:
+                if exc.status_code == 409: continue
+                row.last_message = str(exc.detail); db.commit(); continue
+            row.remaining_days -= 1
+            row.next_run = (due + timedelta(days=1)).isoformat(timespec='seconds')
+            row.last_message = f"已启动采集任务 #{result['id']}"
+            if row.remaining_days == 0: row.enabled = 0
+            db.commit()
+
+def schedule_loop():
+    while True:
+        try: schedule_tick()
+        except Exception: pass
+        time.sleep(20)
 
 def cli_command():
     cli = shutil.which('ziniao-cli.cmd') if os.name == 'nt' else shutil.which('ziniao-cli')
@@ -256,10 +331,19 @@ def list_captures():
         return result
 
 @router.get('/captures/{capture_id}/items')
-def capture_items(capture_id: int, page: int = 1, size: int = 100):
+def capture_items(capture_id: int, page: int = 1, size: int = 100, min_price: float | None = None, max_price: float | None = None, min_rating: float | None = None, min_reviews: int | None = None):
     if page < 1 or size < 1 or size > 200: raise HTTPException(400, '分页参数无效')
     with SessionLocal() as db:
         row = db.get(Capture, capture_id)
         if not row: raise HTTPException(404, '任务不存在')
         items = json.loads(row.data)
+        def matches(item):
+            for field, threshold, op in [('price', min_price, 'min'), ('price', max_price, 'max'), ('rating', min_rating, 'min'), ('reviews', min_reviews, 'min')]:
+                if threshold is None: continue
+                value = item.get(field)
+                if not isinstance(value, (int, float)) or (op == 'min' and value < threshold) or (op == 'max' and value > threshold): return False
+            return True
+        items = [item for item in items if matches(item)]
         return {'total': len(items), 'items': items[(page-1)*size:page*size]}
+
+threading.Thread(target=schedule_loop, daemon=True, name='competitor-scheduler').start()
