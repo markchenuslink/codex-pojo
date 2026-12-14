@@ -12,10 +12,10 @@ from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import Integer, String, Text, select
+from sqlalchemy import Integer, String, Text, select, inspect, text
 from sqlalchemy.orm import Mapped, mapped_column
 
-from backend.main import Base, SessionLocal, engine
+from backend.main import Base, SessionLocal, engine, Product
 
 router = APIRouter(prefix='/api/competitors', tags=['竞品采集'])
 lock = threading.Lock()
@@ -31,6 +31,7 @@ class Capture(Base):
     error: Mapped[str] = mapped_column(Text, default='')
     data: Mapped[str] = mapped_column(Text, default='[]')
     url: Mapped[str] = mapped_column(Text, default='')
+    giga_category: Mapped[str] = mapped_column(String, default='')
 
 class CollectionSchedule(Base):
     __tablename__ = 'competitor_schedules'
@@ -41,8 +42,13 @@ class CollectionSchedule(Base):
     remaining_days: Mapped[int] = mapped_column(Integer)
     enabled: Mapped[int] = mapped_column(Integer, default=1)
     last_message: Mapped[str] = mapped_column(Text, default='')
+    giga_category: Mapped[str] = mapped_column(String, default='')
 
 Base.metadata.create_all(engine)
+with engine.begin() as conn:
+    for table in ('competitor_captures', 'competitor_schedules'):
+        if 'giga_category' not in {c['name'] for c in inspect(conn).get_columns(table)}:
+            conn.execute(text(f"ALTER TABLE {table} ADD COLUMN giga_category VARCHAR NOT NULL DEFAULT ''"))
 with SessionLocal() as db:
     for interrupted in db.scalars(select(Capture).where(Capture.status == '运行中')).all():
         interrupted.status = '不完整'
@@ -86,23 +92,30 @@ class ScheduleRequest(BaseModel):
     category: str
     start_at: str
     days: int = Field(ge=1, le=365)
+    giga_category: str = Field(min_length=1)
+
+def validate_giga_category(name: str):
+    with SessionLocal() as db:
+        if not db.scalar(select(Product.id).where(Product.category == name).limit(1)):
+            raise HTTPException(400, '请选择现有 GIGA 商品类目')
 
 @router.get('/schedules')
 def list_schedules():
     with SessionLocal() as db:
         rows = db.scalars(select(CollectionSchedule).order_by(CollectionSchedule.id.desc())).all()
-        return [{'id': r.id, 'platform': r.platform, 'category': r.category, 'next_run': r.next_run,
+        return [{'id': r.id, 'platform': r.platform, 'category': r.category, 'giga_category': r.giga_category, 'next_run': r.next_run,
                  'remaining_days': r.remaining_days, 'enabled': bool(r.enabled), 'last_message': r.last_message} for r in rows]
 
 @router.post('/schedules')
 def create_schedule(req: ScheduleRequest):
     if req.platform != 'homedepot' or req.category not in CATEGORIES: raise HTTPException(400, '不支持该平台或类目')
+    validate_giga_category(req.giga_category)
     try: start = datetime.fromisoformat(req.start_at)
     except ValueError: raise HTTPException(400, '开始时间格式无效')
     if start.tzinfo is not None: raise HTTPException(400, '请使用本机时间')
     if start <= datetime.now(): raise HTTPException(400, '开始时间必须晚于当前时间')
     with SessionLocal() as db:
-        row = CollectionSchedule(platform=req.platform, category=req.category, next_run=start.isoformat(timespec='seconds'), remaining_days=req.days, enabled=1, last_message='等待执行')
+        row = CollectionSchedule(platform=req.platform, category=req.category, giga_category=req.giga_category, next_run=start.isoformat(timespec='seconds'), remaining_days=req.days, enabled=1, last_message='等待执行')
         db.add(row); db.commit(); db.refresh(row); return {'id': row.id}
 
 @router.post('/schedules/{schedule_id}/stop')
@@ -130,7 +143,9 @@ def schedule_tick():
                 db.commit()
                 if not row.enabled or due > now: continue
             try:
-                result = create_category_run(CategoryRequest(category=row.category))
+                if not row.giga_category:
+                    row.enabled = 0; row.last_message = '旧计划未关联 GIGA 类目，请重新创建'; db.commit(); continue
+                result = create_category_run(CategoryRequest(category=row.category, giga_category=row.giga_category))
             except HTTPException as exc:
                 if exc.status_code == 409: continue
                 row.last_message = str(exc.detail); db.commit(); continue
@@ -176,6 +191,7 @@ def nested(payload, key):
 
 class CategoryRequest(BaseModel):
     category: str
+    giga_category: str = Field(min_length=1)
 
 def run_category(capture_id, category):
     session = None
@@ -249,10 +265,11 @@ def run_category(capture_id, category):
 @router.post('/category-runs')
 def create_category_run(req: CategoryRequest):
     if req.category not in CATEGORIES: raise HTTPException(400, '请选择有效的浴室柜子类目')
+    validate_giga_category(req.giga_category)
     if not lock.acquire(blocking=False): raise HTTPException(409, '已有采集任务运行中')
     try:
         with SessionLocal() as db:
-            row = Capture(store_id='27090304716803', session_id='', target_id='',
+            row = Capture(store_id='27090304716803', session_id='', target_id='', giga_category=req.giga_category,
                           created_at=datetime.now(timezone.utc).isoformat(), status='运行中', url=CATEGORIES[req.category][1])
             db.add(row); db.commit(); db.refresh(row); capture_id = row.id
         threading.Thread(target=run_category, args=(capture_id, req.category), daemon=True).start()
@@ -327,8 +344,49 @@ def list_captures():
         for r in rows:
             items = json.loads(r.data)
             result.append({'id': r.id, 'created_at': r.created_at, 'status': r.status, 'error': r.error,
-                           'url': r.url, 'items': items[:100], 'count': len(items), 'store_id': r.store_id})
+                           'url': r.url, 'items': items[:100], 'count': len(items), 'store_id': r.store_id, 'giga_category': r.giga_category})
         return result
+
+class CaptureCategoryUpdate(BaseModel):
+    giga_category: str = Field(min_length=1)
+
+@router.put('/captures/{capture_id}/category')
+def set_capture_category(capture_id: int, req: CaptureCategoryUpdate):
+    validate_giga_category(req.giga_category)
+    with SessionLocal() as db:
+        row = db.get(Capture, capture_id)
+        if not row: raise HTTPException(404, '任务不存在')
+        if row.status == '运行中': raise HTTPException(409, '运行中的采集不能更改类目')
+        row.giga_category = req.giga_category; db.commit()
+        return {'ok': True}
+
+@router.get('/items')
+def category_items(giga_category: str, page: int = 1, size: int = 100, min_price: float | None = None, max_price: float | None = None, min_rating: float | None = None, min_reviews: int | None = None):
+    if page < 1 or size < 1 or size > 200: raise HTTPException(400, '分页参数无效')
+    validate_giga_category(giga_category)
+    with SessionLocal() as db:
+        rows = db.scalars(select(Capture).where(Capture.giga_category == giga_category).order_by(Capture.id.desc())).all()
+        seen_sources, seen_products, items, sources = set(), set(), [], []
+        for row in rows:
+            if row.url in seen_sources: continue
+            records = json.loads(row.data)
+            if not records: continue
+            seen_sources.add(row.url)
+            sources.append({'id': row.id, 'status': row.status, 'url': row.url, 'created_at': row.created_at})
+            for item in records:
+                if item.get('product_id') in seen_products: continue
+                seen_products.add(item.get('product_id'))
+                item['capture_id'] = row.id
+                items.append(item)
+        items = [item for item in items if item_matches(item, min_price, max_price, min_rating, min_reviews)]
+        return {'total': len(items), 'items': items[(page-1)*size:page*size], 'sources': sources}
+
+def item_matches(item, min_price, max_price, min_rating, min_reviews):
+    for field, threshold, op in [('price', min_price, 'min'), ('price', max_price, 'max'), ('rating', min_rating, 'min'), ('reviews', min_reviews, 'min')]:
+        if threshold is None: continue
+        value = item.get(field)
+        if not isinstance(value, (int, float)) or (op == 'min' and value < threshold) or (op == 'max' and value > threshold): return False
+    return True
 
 @router.get('/captures/{capture_id}/items')
 def capture_items(capture_id: int, page: int = 1, size: int = 100, min_price: float | None = None, max_price: float | None = None, min_rating: float | None = None, min_reviews: int | None = None):
@@ -337,13 +395,7 @@ def capture_items(capture_id: int, page: int = 1, size: int = 100, min_price: fl
         row = db.get(Capture, capture_id)
         if not row: raise HTTPException(404, '任务不存在')
         items = json.loads(row.data)
-        def matches(item):
-            for field, threshold, op in [('price', min_price, 'min'), ('price', max_price, 'max'), ('rating', min_rating, 'min'), ('reviews', min_reviews, 'min')]:
-                if threshold is None: continue
-                value = item.get(field)
-                if not isinstance(value, (int, float)) or (op == 'min' and value < threshold) or (op == 'max' and value > threshold): return False
-            return True
-        items = [item for item in items if matches(item)]
+        items = [item for item in items if item_matches(item, min_price, max_price, min_rating, min_reviews)]
         return {'total': len(items), 'items': items[(page-1)*size:page*size]}
 
 threading.Thread(target=schedule_loop, daemon=True, name='competitor-scheduler').start()
