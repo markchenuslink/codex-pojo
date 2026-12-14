@@ -33,7 +33,7 @@ def giga_post(path:str,payload:dict):
  return result.get('data',result)
 class Product(Base):
  __tablename__='products'
- id:Mapped[int]=mapped_column(primary_key=True); sku:Mapped[str]=mapped_column(String,unique=True,index=True); name:Mapped[str]=mapped_column(String); stock:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True); status:Mapped[str]=mapped_column(String,default='监控中'); updated:Mapped[str]=mapped_column(String,default=''); category:Mapped[str]=mapped_column(String,default='待分类',index=True); category_path:Mapped[str]=mapped_column(Text,default=''); seller:Mapped[str]=mapped_column(String,default=''); inventory_json:Mapped[str]=mapped_column(Text,default='{}')
+ id:Mapped[int]=mapped_column(primary_key=True); sku:Mapped[str]=mapped_column(String,unique=True,index=True); name:Mapped[str]=mapped_column(String); stock:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True); status:Mapped[str]=mapped_column(String,default='监控中'); updated:Mapped[str]=mapped_column(String,default=''); category:Mapped[str]=mapped_column(String,default='待分类',index=True); category_path:Mapped[str]=mapped_column(Text,default=''); seller:Mapped[str]=mapped_column(String,default=''); inventory_json:Mapped[str]=mapped_column(Text,default='{}'); buyer_available:Mapped[int|None]=mapped_column(Integer,nullable=True); buyer_estimated:Mapped[int|None]=mapped_column(Integer,nullable=True); seller_available:Mapped[int|None]=mapped_column(Integer,nullable=True)
 class InventorySnapshot(Base):
  __tablename__='inventory_snapshots'
  id:Mapped[int]=mapped_column(primary_key=True); product_id:Mapped[int]=mapped_column(ForeignKey('products.id'),index=True); captured_at:Mapped[str]=mapped_column(String,index=True); available:Mapped[int|None]=mapped_column(Integer,nullable=True); estimated:Mapped[int|None]=mapped_column(Integer,nullable=True); seller_available:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True)
@@ -47,8 +47,8 @@ Base.metadata.create_all(engine)
 from sqlalchemy import inspect, text
 with engine.begin() as conn:
  cols={c['name'] for c in inspect(engine).get_columns('products')}
- for name,typ,default in [('category','VARCHAR','"待分类"'),('category_path','TEXT','""'),('seller','VARCHAR','""'),('inventory_json','TEXT','"{}"')]:
-  if name not in cols: conn.execute(text(f'ALTER TABLE products ADD COLUMN {name} {typ} NOT NULL DEFAULT {default}'))
+ for name,typ,default in [('category','VARCHAR','"待分类"'),('category_path','TEXT','""'),('seller','VARCHAR','""'),('inventory_json','TEXT','"{}"'),('buyer_available','INTEGER','NULL'),('buyer_estimated','INTEGER','NULL'),('seller_available','INTEGER','NULL')]:
+  if name not in cols: conn.execute(text(f'ALTER TABLE products ADD COLUMN {name} {typ} DEFAULT {default}' if default=='NULL' else f'ALTER TABLE products ADD COLUMN {name} {typ} NOT NULL DEFAULT {default}'))
 def db():
  s=SessionLocal()
  try: yield s
@@ -86,7 +86,7 @@ def products(q:str='',page:int=1,size:int=20,s:Session=Depends(db)):
  if q: stmt=stmt.where((Product.sku.contains(q))|(Product.name.contains(q)))
  total=s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
  rows=s.scalars(stmt.order_by(Product.id).offset((page-1)*size).limit(size)).all()
- return {'items':[{'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'price':p.price,'status':p.status,'updated':p.updated} for p in rows],'total':total}
+ return {'items':[{'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'buyer_available':p.buyer_available,'buyer_estimated':p.buyer_estimated,'seller_available':p.seller_available,'price':p.price,'status':p.status,'updated':p.updated} for p in rows],'total':total}
 @app.get('/api/listings')
 def listings(s:Session=Depends(db)):
  return [{'id':l.id,'product_id':l.product_id,'sku':s.get(Product,l.product_id).sku,'name':s.get(Product,l.product_id).name,'title':l.title,'highlights':json.loads(l.highlights),'copy':l.copy,'bullets':json.loads(l.bullets),'status':l.status} for l in s.scalars(select(Listing)).all()]
@@ -181,7 +181,7 @@ def overview(s:Session=Depends(db)):
  low=s.scalar(select(func.count()).select_from(Product).where(Product.stock<20)) or 0
  pending=s.scalar(select(func.count()).select_from(Listing).where(Listing.status=='待审核')) or 0
  cats=[{'name':n or '待分类','count':c} for n,c in s.execute(select(Product.category,func.count(Product.id)).group_by(Product.category).order_by(func.count(Product.id).desc())).all()]
- return {'products':total,'low_stock':low,'pending_listings':pending,'categories':cats,'environment':GIGA_ENV}
+ return {'products':total,'low_stock':low,'pending_listings':pending,'categories':cats,'environment':GIGA_ENV,'snapshot_time':s.scalar(select(func.max(InventorySnapshot.captured_at)))}
 @app.get('/api/products')
 def products(q:str='',category:str='',page:int=1,size:int=50,s:Session=Depends(db)):
  stmt=select(Product)
@@ -189,7 +189,7 @@ def products(q:str='',category:str='',page:int=1,size:int=50,s:Session=Depends(d
  if category: stmt=stmt.where(Product.category==category)
  total=s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
  rows=s.scalars(stmt.order_by(Product.name).offset((page-1)*size).limit(min(size,500))).all()
- return {'items':[{'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'price':p.price,'status':p.status,'updated':p.updated,'category':p.category,'category_path':p.category_path,'seller':p.seller} for p in rows],'total':total,'page':page}
+ return {'items':[{'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'buyer_available':p.buyer_available,'buyer_estimated':p.buyer_estimated,'seller_available':p.seller_available,'price':p.price,'status':p.status,'updated':p.updated,'category':p.category,'category_path':p.category_path,'seller':p.seller} for p in rows],'total':total,'page':page}
 @app.post('/api/giga/sync/full')
 def giga_sync_full(s:Session=Depends(db)):
  first=giga_post('/buyer/product/skus/v1',{'page':1,'pageSize':5000}); pageinfo=first.get('pageInfo',{}); allrows=list(first.get('records',[]))
@@ -215,9 +215,9 @@ def giga_sync_full(s:Session=Depends(db)):
    p=bysku[sku]; d=dm.get(sku,{}); inv=im.get(sku,{}); buyer=inv.get('buyerInventoryInfo') or {}; sellerinv=inv.get('sellerInventoryInfo') or {}; price=pm.get(sku,{})
    cp=d.get('categoryPath') or d.get('categoryName') or d.get('category') or ''
    if isinstance(cp,list): cp=' / '.join(str(x.get('name') if isinstance(x,dict) else x) for x in cp)
-   p.category_path=str(cp); p.category=str(cp).split('/')[-1].strip() if cp else '待分类'; p.seller=(d.get('sellerInfo') or price.get('sellerInfo') or {}).get('sellerStore','')
+   p.category_path=str(cp); p.category=str(cp).split('>>')[-1].split('/')[-1].strip() if cp else '待分类'; p.seller=(d.get('sellerInfo') or price.get('sellerInfo') or {}).get('sellerStore','')
    available=buyer.get('totalBuyerAvailableInventory'); estimated=buyer.get('buyerEstimatedInventory'); seller_available=sellerinv.get('sellerAvailableInventory')
-   p.stock=available if available is not None else seller_available
+   p.buyer_available=available; p.buyer_estimated=estimated; p.seller_available=seller_available; p.stock=seller_available if seller_available is not None else available
    p.price=price.get('exclusivePrice') or price.get('promotionPrice') or price.get('discountedPrice') or price.get('price')
    p.inventory_json=json.dumps(inv,ensure_ascii=False)
    s.add(InventorySnapshot(product_id=p.id,captured_at=now,available=available,estimated=estimated,seller_available=seller_available,price=p.price))
