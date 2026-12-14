@@ -176,6 +176,37 @@ def cli_command():
     if not node or not entry.is_file(): raise ValueError('无法找到紫鸟 CLI 的 Node 入口')
     return [node, str(entry)]
 
+def client_status():
+    proc = subprocess.run(cli_command() + ['doctor'], capture_output=True, text=True,
+                          encoding='utf-8', errors='replace', timeout=35)
+    output = proc.stdout + proc.stderr
+    if '紫鸟客户端未启动或本地服务未就绪' in output:
+        return {'state': 'not_running', 'message': '紫鸟客户端未启动或本地服务未就绪'}
+    if '客户端已启动，但尚未登录' in output or 'CLIENT_LOGGED_OUT' in output:
+        return {'state': 'login_required', 'message': '请在紫鸟客户端选择企业登录并完成验证'}
+    if '客户端登录用户:' in output and 'ZClaw Bridge 连通正常' in output and 'API Key 有效' in output:
+        return {'state': 'ready', 'message': '紫鸟客户端已登录，连接正常'}
+    return {'state': 'error', 'message': '紫鸟认证、终端绑定或连接检查未通过，请运行 ziniao-cli doctor 查看详情'}
+
+def ensure_client():
+    status = client_status()
+    if status['state'] == 'not_running':
+        executable = shutil.which('ziniao.exe' if os.name == 'nt' else 'ziniao')
+        if not executable: raise ValueError('未找到紫鸟启动命令，请先手动启动客户端')
+        proc = subprocess.run([executable, 'start'], capture_output=True, text=True,
+                              encoding='utf-8', errors='replace', timeout=30,
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        if proc.returncode: raise ValueError('紫鸟客户端启动失败，请手动启动并检查')
+        for _ in range(6):
+            time.sleep(3); status = client_status()
+            if status['state'] != 'not_running': break
+    if status['state'] != 'ready': raise ValueError(status['message'])
+
+@router.get('/client-status')
+def get_client_status():
+    try: return client_status()
+    except (OSError, subprocess.SubprocessError, ValueError): return {'state': 'error', 'message': '无法检查紫鸟客户端，请检查 CLI 安装'}
+
 def cli(*args, json_result=True, timeout=100):
     proc = subprocess.run(cli_command() + list(args), capture_output=True, text=True,
                           encoding='utf-8', errors='replace', timeout=timeout)
@@ -205,6 +236,7 @@ def run_category(capture_id, category):
     with SessionLocal() as db:
         row = db.get(Capture, capture_id)
         try:
+            ensure_client()
             session = nested(cli('session', 'start', '--agent', 'other', '--model', 'other',
                                  '--summary', 'Home Depot 浴室柜类目采集'), 'cli_session_id')
             row.session_id = session; db.commit()

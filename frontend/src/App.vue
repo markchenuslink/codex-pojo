@@ -14,6 +14,8 @@ const result = ref<any>(null), page = ref(1), total = ref(0)
 const captures = ref<any[]>([]), captureError = ref(''), captureBusy = ref(false), captureItems = ref<any[]>([]), capturePageNo = ref(1), captureTotal = ref(0), selectedCapture = ref<number | null>(null), captureSources = ref<any[]>([])
 const competitorFilter = reactive({ platform: 'homedepot', category: '', min_price: undefined as number | undefined, max_price: undefined as number | undefined, min_rating: undefined as number | undefined, min_reviews: undefined as number | undefined })
 const schedules = ref<any[]>([]), scheduleForm = reactive({ platform: 'homedepot', category: 'bathroom-vanities', giga_category: '', start_at: '', days: 7 }), scheduleBusy = ref(false)
+const clientState = ref<any>(null)
+async function loadClientStatus() { try { clientState.value = (await api.get('/competitors/client-status')).data } catch { clientState.value = { state: 'error', message: '无法检查紫鸟客户端' } } }
 const historyOpen = ref(false), historyTitle = ref(''), historyPoints = ref<any[]>([])
 async function showHistory(row: any) { try { const categoryName = active.value === 'AI 选品' ? competitorFilter.category : captures.value.find(c => c.id === selectedCapture.value)?.giga_category; if (!categoryName) { captureError.value = '请先为采集记录关联 GIGA 类目'; return }; const r = await api.get(`/competitors/history/${encodeURIComponent(row.product_id)}`, { params: { giga_category: categoryName } }); historyTitle.value = `${row.title || row.product_id} · 变化趋势`; historyPoints.value = r.data.points; historyOpen.value = true } catch (e: any) { captureError.value = e.response?.data?.detail || e.message } }
 async function loadSchedules() { try { schedules.value = (await api.get('/competitors/schedules')).data } catch (e: any) { captureError.value = e.response?.data?.detail || e.message } }
@@ -56,7 +58,7 @@ function selectCategory(name: string) { active.value = name; filters.category = 
 function selectMenu(name: string) {
   if (name === '全部产品') { treeOpen.value = !treeOpen.value; active.value = '全部产品'; filters.category = ''; page.value = 1; q.value = ''; loadProducts(); return }
   active.value = name
-  if (name === '采集任务' || name === 'AI 选品') { openCaptures(); if (name === '采集任务') loadSchedules() }
+  if (name === '采集任务' || name === 'AI 选品') { openCaptures(); if (name === '采集任务') { loadSchedules(); loadClientStatus() } }
   if (name === '总览') { filters.category = ''; page.value = 1; loadProducts() }
 }
 function applyFilters() { active.value = '全部产品'; page.value = 1; loadProducts() }
@@ -144,6 +146,7 @@ onUnmounted(() => clearInterval(captureTimer))
           </div>
           <el-alert v-if="captureError" :title="captureError" type="error" :closable="false" />
           <template v-if="active === '采集任务'">
+            <div class="filter-bar" style="margin-top:16px"><span>紫鸟客户端：{{ clientState?.message || '正在检查' }}</span><el-button size="small" @click="loadClientStatus">重新检查</el-button><span>采集时如未启动会自动启动；未登录时请在紫鸟窗口选择企业登录。</span></div>
             <div class="sectionhead" style="margin-top:24px"><div><h2>定时采集计划</h2><p>按电脑本地时间每天执行一次；后端、电脑和紫鸟客户端需保持运行。错过的日期不补跑。</p></div></div>
             <div class="filter-bar"><el-select v-model="scheduleForm.platform" style="width:140px"><el-option label="Home Depot" value="homedepot"/></el-select><el-select v-model="scheduleForm.giga_category" filterable placeholder="选择 GIGA 类目" style="width:210px"><el-option v-for="c in categories" :key="c.name" :label="`${c.name} (${c.count})`" :value="c.name"/></el-select><el-date-picker v-model="scheduleForm.start_at" type="datetime" value-format="YYYY-MM-DDTHH:mm:ss" placeholder="首次执行时间" style="width:220px"/><span>连续</span><el-input-number v-model="scheduleForm.days" :min="1" :max="365" :precision="0" style="width:110px"/><span>天</span><el-button type="primary" :loading="scheduleBusy" :disabled="!scheduleForm.start_at || !scheduleForm.giga_category" @click="saveSchedule">创建计划</el-button><el-button :loading="captureBusy" :disabled="!scheduleForm.giga_category || captures.some(c => c.status === '运行中')" @click="capturePage">立即采集</el-button></div>
             <el-table :data="schedules" stripe><el-table-column prop="id" label="计划" width="70"/><el-table-column label="平台" width="130"><template #default>Home Depot</template></el-table-column><el-table-column prop="giga_category" label="GIGA 类目" width="170"/><el-table-column label="平台类目" width="200"><template #default="s">{{ categoryLabel(s.row.category) }}</template></el-table-column><el-table-column prop="next_run" label="下次执行（本机时间）" width="210"/><el-table-column prop="remaining_days" label="剩余天数" width="100"/><el-table-column label="状态" width="100"><template #default="s">{{ s.row.enabled ? '启用中' : '已结束' }}</template></el-table-column><el-table-column prop="last_message" label="最近状态" min-width="170"/><el-table-column label="操作" width="80"><template #default="s"><el-button v-if="s.row.enabled" text type="danger" @click="stopSchedule(s.row.id)">停止</el-button></template></el-table-column></el-table>
