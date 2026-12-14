@@ -5,6 +5,8 @@ import os
 import shutil
 import subprocess
 import threading
+import time
+from urllib.parse import urlparse
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -31,6 +33,11 @@ class Capture(Base):
     url: Mapped[str] = mapped_column(Text, default='')
 
 Base.metadata.create_all(engine)
+with SessionLocal() as db:
+    for interrupted in db.scalars(select(Capture).where(Capture.status == '运行中')).all():
+        interrupted.status = '不完整'
+        interrupted.error = '后端重启导致任务中断，已保留已采集数据，请重新启动采集'
+    db.commit()
 
 class CaptureRequest(BaseModel):
     store_id: str = Field(min_length=1, max_length=100)
@@ -43,7 +50,7 @@ SCRIPT = r'''(() => {
  const host = location.hostname.toLowerCase();
  if (host !== 'homedepot.com' && host !== 'www.homedepot.com') throw new Error('当前页面不是 Home Depot');
  const items = [], seen = new Set();
- for (const card of document.querySelectorAll('[data-testid="product-pod"]')) {
+ for (const card of document.querySelectorAll('[data-testid="product-pod"][clickid*="ProductListing"]')) {
    const a = card.querySelector('a[href*="/p/"]'); if (!a) continue;
    const u = new URL(a.href, location.href), m = u.pathname.match(/\/(\d{6,})(?:\/|$)/);
    if (!m || seen.has(m[1])) continue;
@@ -54,8 +61,129 @@ SCRIPT = r'''(() => {
    const title = card.querySelector('[data-testid="attribute-product-label"]')?.innerText.trim() || null;
    items.push({product_id:m[1], url:u.origin+u.pathname, title, brand:card.querySelector('[data-testid="attribute-brandname-inline"]')?.innerText.trim()||null, model:text.match(/Model#\s*([^\n]+)/)?.[1]||null, price:price ? Number((price[1]+'.'+price[2]).replace(/,/g,'')) : null, rating:rating ? Number(rating[1]) : null, reviews:rating ? Number(rating[2].replace(/,/g,'')) : null, sponsored:/\bSponsored\b/i.test(text), text:text.slice(0,3000), image_url:card.querySelector('[data-testid="product-image__wrapper"] img')?.src||null, position:items.length+1});
  }
- return {url:location.href,title:document.title,items};
+ const range = document.body.innerText.match(/Viewing\s+([\d,]+)\s*[-–]\s*([\d,]+)\s+of\s+([\d,]+)/i);
+ const next = document.querySelector('a[aria-label="Skip to Next Page"]');
+ return {url:location.href,title:document.title,items, range:range ? range.slice(1).map(x=>Number(x.replace(/,/g,''))) : null, next:next?.href||null};
 })()'''
+
+CATEGORIES = {
+    'with-tops': ('浴室柜（带台面）', 'https://www.homedepot.com/b/Bath-Bathroom-Vanities-Bathroom-Vanities-with-Tops/N-5yc1vZcfw5'),
+    'without-tops': ('浴室柜（不带台面）', 'https://www.homedepot.com/b/Bath-Bathroom-Vanities-Bathroom-Vanities-without-Tops/N-5yc1vZcfv9'),
+}
+
+def cli_command():
+    cli = shutil.which('ziniao-cli.cmd') if os.name == 'nt' else shutil.which('ziniao-cli')
+    if not cli: raise ValueError('未找到 ziniao-cli，请安装并加入 PATH')
+    if os.name != 'nt': return [cli]
+    entry = Path(cli).parent / 'node_modules' / '@ziniao-open' / 'cli' / 'scripts' / 'run.js'
+    node = shutil.which('node')
+    if not node or not entry.is_file(): raise ValueError('无法找到紫鸟 CLI 的 Node 入口')
+    return [node, str(entry)]
+
+def cli(*args, json_result=True, timeout=100):
+    proc = subprocess.run(cli_command() + list(args), capture_output=True, text=True,
+                          encoding='utf-8', errors='replace', timeout=timeout)
+    if proc.returncode: raise ValueError((proc.stdout or proc.stderr or '紫鸟命令失败')[:2000])
+    if not json_result: return None
+    start = proc.stdout.find('{')
+    if start < 0: raise ValueError('紫鸟 CLI 未返回 JSON：' + proc.stdout[:500])
+    payload = json.loads(proc.stdout[start:])
+    if payload.get('ok') is False: raise ValueError(json.dumps(payload.get('error'), ensure_ascii=False))
+    return payload
+
+def nested(payload, key):
+    value = payload
+    for _ in range(8):
+        if not isinstance(value, dict): break
+        if key in value: return value[key]
+        value = value.get('data', value.get('result', value.get('value')))
+    raise ValueError('紫鸟返回缺少 ' + key)
+
+class CategoryRequest(BaseModel):
+    category: str
+
+def run_category(capture_id, category):
+    session = None
+    items = {}
+    with SessionLocal() as db:
+        row = db.get(Capture, capture_id)
+        try:
+            session = nested(cli('session', 'start', '--agent', 'other', '--model', 'other',
+                                 '--summary', 'Home Depot 浴室柜类目采集'), 'cli_session_id')
+            row.session_id = session; db.commit()
+            store = row.store_id
+            cli('store', 'open', '--id', store, '--expected-name', 'Homedepot-D28(+D59)-IDM',
+                '--session', session, '--request-timeout', '90s', timeout=100)
+            pages = nested(cli('page', 'list', '--store-id', store, '--session', session), 'pages')
+            buyer = [p for p in pages if urlparse(p.get('url', '')).hostname in ('homedepot.com','www.homedepot.com')]
+            if len(buyer) > 1: raise ValueError('存在多个 Home Depot 买家标签页，请保留一个后重试')
+            target = buyer[0]['targetId'] if buyer else None
+            if not target:
+                # Do not replace a seller tab when the client cannot open a new page.
+                cli('page', 'visit', '--store-id', store, '--session', session, '--new-page',
+                    '--url', CATEGORIES[category][1], '--wait-until', 'domcontentloaded', json_result=False)
+                pages = nested(cli('page', 'list', '--store-id', store, '--session', session), 'pages')
+                buyer = [p for p in pages if urlparse(p.get('url', '')).hostname in ('homedepot.com','www.homedepot.com')]
+                if len(buyer) != 1: raise ValueError('无法唯一定位新建的买家标签页')
+                target = buyer[0]['targetId']
+            row.target_id = target; db.commit()
+            url = CATEGORIES[category][1]; visited = set(); page_number = 0; expected_start = 1; initial_total = None
+            while url:
+                parsed = urlparse(url)
+                if parsed.scheme != 'https' or parsed.hostname not in ('homedepot.com','www.homedepot.com') or parsed.path != urlparse(CATEGORIES[category][1]).path:
+                    raise ValueError('分页链接超出指定类目，已停止')
+                if url in visited: raise ValueError('分页链接重复，已停止')
+                visited.add(url)
+                cli('page', 'visit', '--store-id', store, '--session', session, '--target-id', target,
+                    '--url', url, '--wait-until', 'domcontentloaded', '--timeout', '45000', json_result=False)
+                cli('page', 'scroll', '--store-id', store, '--session', session, '--target-id', target,
+                    '--y', '12000', json_result=False)
+                time.sleep(2)
+                encoded = base64.b64encode(SCRIPT.encode('utf-8')).decode('ascii')
+                result = nested(cli('page', 'exec', '--store-id', store, '--session', session,
+                                    '--target-id', target, '--base64', encoded), 'result')
+                if not isinstance(result, dict) or not result.get('range'): raise ValueError('未找到分页范围，页面可能被拦截或结构已变化')
+                start, end, total = result['range']
+                if initial_total is None: initial_total = total
+                elif total != initial_total: raise ValueError(f'网站结果总数从 {initial_total} 变化到 {total}，无法确认快照完整性')
+                if start != expected_start or end < start: raise ValueError(f'分页范围异常：{start}-{end}，预期从 {expected_start} 开始')
+                records = result.get('items', [])
+                if len(records) != end-start+1: raise ValueError(f'第 {page_number+1} 页应有 {end-start+1} 条，实际识别 {len(records)} 条；已停止，等待检查')
+                for item in records:
+                    item['position'] += start-1
+                    items.setdefault(item['product_id'], item)
+                page_number += 1; expected_start = end+1
+                row.url = CATEGORIES[category][1]; row.data = json.dumps(list(items.values()), ensure_ascii=False)
+                row.status = '运行中'; row.error = f'{CATEGORIES[category][0]}：第 {page_number} 页，页面范围 {start}-{end} / {total}，去重 {len(items)} 条'
+                db.commit()
+                if end >= total: url = None
+                else:
+                    url = result.get('next')
+                    if not url: raise ValueError(f'网站未提供下一页，已读取至 {end} / {total}，结果不完整')
+                time.sleep(1)
+            if len(items) != total: raise ValueError(f'网站显示 {total} 条，但去重后仅 {len(items)} 条，可能有重复或遗漏')
+            row.status = '完成'; row.error = f'完成 {page_number} 页，去重 {len(items)} 条；网站显示 {total} 条'
+        except Exception as exc:
+            row.status = '不完整' if items else '失败'; row.error = str(exc)[:2000]
+        finally:
+            if session:
+                try: cli('session', 'end', session, timeout=30)
+                except Exception: pass
+            db.commit(); lock.release()
+
+@router.post('/category-runs')
+def create_category_run(req: CategoryRequest):
+    if req.category not in CATEGORIES: raise HTTPException(400, '请选择有效的浴室柜子类目')
+    if not lock.acquire(blocking=False): raise HTTPException(409, '已有采集任务运行中')
+    try:
+        with SessionLocal() as db:
+            row = Capture(store_id='27090304716803', session_id='', target_id='',
+                          created_at=datetime.now(timezone.utc).isoformat(), status='运行中', url=CATEGORIES[req.category][1])
+            db.add(row); db.commit(); db.refresh(row); capture_id = row.id
+        threading.Thread(target=run_category, args=(capture_id, req.category), daemon=True).start()
+        return {'id': capture_id}
+    except Exception:
+        lock.release(); raise
 
 def run_capture(capture_id: int, req: CaptureRequest):
     with SessionLocal() as db:
@@ -120,5 +248,18 @@ def create_capture(req: CaptureRequest):
 def list_captures():
     with SessionLocal() as db:
         rows = db.scalars(select(Capture).order_by(Capture.id.desc()).limit(50)).all()
-        return [{'id': r.id, 'created_at': r.created_at, 'status': r.status, 'error': r.error,
-                 'url': r.url, 'items': json.loads(r.data), 'store_id': r.store_id} for r in rows]
+        result = []
+        for r in rows:
+            items = json.loads(r.data)
+            result.append({'id': r.id, 'created_at': r.created_at, 'status': r.status, 'error': r.error,
+                           'url': r.url, 'items': items[:100], 'count': len(items), 'store_id': r.store_id})
+        return result
+
+@router.get('/captures/{capture_id}/items')
+def capture_items(capture_id: int, page: int = 1, size: int = 100):
+    if page < 1 or size < 1 or size > 200: raise HTTPException(400, '分页参数无效')
+    with SessionLocal() as db:
+        row = db.get(Capture, capture_id)
+        if not row: raise HTTPException(404, '任务不存在')
+        items = json.loads(row.data)
+        return {'total': len(items), 'items': items[(page-1)*size:page*size]}

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, reactive } from 'vue'
+import { ref, onMounted, onUnmounted, computed, reactive } from 'vue'
 import axios from 'axios'
 import { DataBoard, Goods, Refresh, Search, Setting, TrendCharts, Box, Clock, Shop, EditPen, CollectionTag, ArrowDown, ArrowRight } from '@element-plus/icons-vue'
 
@@ -8,11 +8,13 @@ const active = ref('总览'), treeOpen = ref(false)
 const overview = ref<any>({ products: 0, low_stock: 0, categories: [] })
 const categories = ref<any[]>([]), products = ref<any[]>([]), q = ref(''), busy = ref(false)
 const result = ref<any>(null), page = ref(1), total = ref(0)
-const captures = ref<any[]>([]), captureForm = reactive({ store_id: '27090304716803', session_id: '', target_id: '' }), captureError = ref(''), captureBusy = ref(false)
+const captures = ref<any[]>([]), category = ref('with-tops'), captureError = ref(''), captureBusy = ref(false), captureItems = ref<any[]>([]), capturePageNo = ref(1), captureTotal = ref(0), selectedCapture = ref<number | null>(null)
 async function loadCaptures() { try { captures.value = (await api.get('/competitors/captures')).data } catch (e: any) { captureError.value = e.response?.data?.detail || e.message } }
+async function loadCaptureItems() { if (selectedCapture.value == null) return; try { const r = await api.get(`/competitors/captures/${selectedCapture.value}/items`, { params: { page: capturePageNo.value, size: 100 } }); captureItems.value = r.data.items; captureTotal.value = r.data.total } catch (e: any) { captureError.value = e.response?.data?.detail || e.message } }
+async function selectCapture(row: any) { selectedCapture.value = row.id; capturePageNo.value = 1; await loadCaptureItems() }
 async function capturePage() {
   captureBusy.value = true; captureError.value = ''
-  try { await api.post('/competitors/captures', captureForm); await loadCaptures() }
+  try { const r = await api.post('/competitors/category-runs', { category: category.value }); selectedCapture.value = r.data.id; capturePageNo.value = 1; await loadCaptures(); await loadCaptureItems() }
   catch (e: any) { captureError.value = e.response?.data?.detail || e.message }
   finally { captureBusy.value = false }
 }
@@ -50,7 +52,9 @@ async function sync() {
   catch (e: any) { result.value = e.response?.data?.detail || e.message }
   finally { busy.value = false }
 }
-onMounted(load)
+let captureTimer: ReturnType<typeof setInterval>
+onMounted(() => { load(); captureTimer = setInterval(() => { if (active.value === '采集任务' || active.value === 'AI 选品') { loadCaptures(); if (selectedCapture.value != null) loadCaptureItems() } }, 8000) })
+onUnmounted(() => clearInterval(captureTimer))
 </script>
 
 <template>
@@ -101,19 +105,18 @@ onMounted(load)
           <div class="pager"><span>共 {{ total.toLocaleString() }} 条</span><el-pagination v-model:current-page="page" :page-size="100" :total="total" layout="prev, pager, next" @current-change="loadProducts" /></div>
         </template>
         <template v-else-if="active === '采集任务' || active === 'AI 选品'">
-          <el-alert title="当前为单页试采：请先在紫鸟店铺打开 Home Depot 浴室柜搜索页。结果尚未验证分页完整性，不能用于销量或下架判断。" type="warning" :closable="false" show-icon />
+          <el-alert title="选择浴室柜子类目后一键采集；任务会逐页保存。网站限制、页面异常或采集不完整时会停止并显示原因，不会标记为完成。" type="warning" :closable="false" show-icon />
           <div v-if="active === '采集任务'" class="filter-bar" style="margin-top:20px">
-            <el-input v-model="captureForm.session_id" placeholder="紫鸟 CLI 任务会话 ID" style="width:230px" />
-            <el-input v-model="captureForm.store_id" placeholder="紫鸟店铺 ID" style="width:180px" />
-            <el-input v-model="captureForm.target_id" placeholder="Home Depot 标签页 ID" style="width:220px" />
-            <el-button type="primary" :loading="captureBusy" :disabled="!captureForm.session_id || !captureForm.store_id || !captureForm.target_id" @click="capturePage">采集当前页</el-button>
+            <el-select v-model="category" style="width:240px"><el-option label="浴室柜（带台面）" value="with-tops"/><el-option label="浴室柜（不带台面）" value="without-tops"/></el-select>
+            <el-button type="primary" :loading="captureBusy" :disabled="captures.some(c => c.status === '运行中')" @click="capturePage">一键采集类目</el-button>
             <el-button @click="loadCaptures">刷新状态</el-button>
           </div>
           <el-alert v-if="captureError" :title="captureError" type="error" :closable="false" />
           <div class="sectionhead"><div><h2>采集记录</h2><p>记录保存于本机，点击刷新查看任务结果；时间为 UTC。</p></div></div>
-          <el-table :data="captures" stripe><el-table-column prop="id" label="任务" width="70"/><el-table-column prop="created_at" label="采集时间 UTC" width="230"/><el-table-column prop="status" label="状态" width="110"/><el-table-column label="商品数" width="90"><template #default="s">{{ s.row.items.length }}</template></el-table-column><el-table-column prop="url" label="页面" show-overflow-tooltip/><el-table-column prop="error" label="错误" show-overflow-tooltip/></el-table>
-          <div class="sectionhead"><div><h2>最近一次试采商品</h2><p>原始卡片文本供人工核对，不代表完整竞品分析。</p></div></div>
-          <el-table :data="captures.find(c => c.status === '试采完成')?.items || []" stripe><el-table-column prop="position" label="位置" width="65"/><el-table-column prop="product_id" label="商品 ID" width="115"/><el-table-column prop="brand" label="品牌" width="135"/><el-table-column prop="title" label="标题" min-width="230" show-overflow-tooltip/><el-table-column prop="model" label="型号" width="130"/><el-table-column label="价格" width="90"><template #default="s">{{ money(s.row.price) }}</template></el-table-column><el-table-column prop="rating" label="评分" width="70"/><el-table-column prop="reviews" label="评论" width="75"/><el-table-column label="广告" width="65"><template #default="s">{{ s.row.sponsored == null ? '—' : s.row.sponsored ? '是' : '否' }}</template></el-table-column><el-table-column prop="text" label="卡片原文" min-width="200" show-overflow-tooltip/><el-table-column label="链接" width="75"><template #default="s"><a :href="s.row.url" target="_blank" rel="noopener noreferrer">查看</a></template></el-table-column></el-table>
+          <el-table :data="captures" stripe highlight-current-row @row-click="selectCapture"><el-table-column prop="id" label="任务" width="70"/><el-table-column prop="created_at" label="采集时间 UTC" width="230"/><el-table-column prop="status" label="状态" width="110"/><el-table-column prop="count" label="商品数" width="90"/><el-table-column prop="url" label="类目" show-overflow-tooltip/><el-table-column prop="error" label="进度 / 原因" min-width="220" show-overflow-tooltip/></el-table>
+          <div class="sectionhead"><div><h2>采集商品</h2><p>点击任务查看商品；每页 100 条，原文可供核对。</p></div></div>
+          <el-table :data="captureItems" stripe><el-table-column prop="position" label="位置" width="65"/><el-table-column prop="product_id" label="商品 ID" width="115"/><el-table-column prop="brand" label="品牌" width="135"/><el-table-column prop="title" label="标题" min-width="230" show-overflow-tooltip/><el-table-column prop="model" label="型号" width="130"/><el-table-column label="价格" width="90"><template #default="s">{{ money(s.row.price) }}</template></el-table-column><el-table-column prop="rating" label="评分" width="70"/><el-table-column prop="reviews" label="评论" width="75"/><el-table-column label="广告" width="65"><template #default="s">{{ s.row.sponsored == null ? '—' : s.row.sponsored ? '是' : '否' }}</template></el-table-column><el-table-column prop="text" label="卡片原文" min-width="200" show-overflow-tooltip/><el-table-column label="链接" width="75"><template #default="s"><a :href="s.row.url" target="_blank" rel="noopener noreferrer" @click.stop>查看</a></template></el-table-column></el-table>
+          <div class="pager"><span>共 {{ captureTotal }} 条</span><el-pagination v-model:current-page="capturePageNo" :page-size="100" :total="captureTotal" layout="prev, pager, next" @current-change="loadCaptureItems" /></div>
         </template>
         <div v-else class="empty"><el-icon><TrendCharts /></el-icon><h2>{{ active }}</h2><p>全量多类目数据底座已就绪，可按需扩展此业务模块。</p></div>
       </section>
