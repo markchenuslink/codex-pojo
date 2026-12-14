@@ -1,20 +1,30 @@
 # 电商自动化选品上架系统
 
 ## 启动
-1. 双击 `start-backend.bat`，后端 API 地址为 http://localhost:8000，接口文档为 http://localhost:8000/docs。
-2. 在 `frontend` 目录执行 `npm run dev`，打开终端显示的前端地址。
-3. 在总览点击“导入 GIGA 库存”导入工作区内的 CSV 样本。
+
+1. 双击 `start-backend.bat` 启动 FastAPI（`http://localhost:8000`，接口文档 `http://localhost:8000/docs`）。
+2. 在 `frontend` 目录执行 `npm run dev`，打开 Vite 显示的地址（默认 `http://localhost:5173`）。
+3. 在页面点击“同步全量库存”可从当前 `.env` 配置的 GIGA 环境同步收藏夹、库存和价格。
 
 ## 技术栈
+
 - Vue 3 + TypeScript + Element Plus + Vite
 - Python FastAPI + SQLAlchemy + SQLite（根目录 `data.db`）
-- XLSX/CSV 导出基础依赖 openpyxl
+- GIGA OpenAPI（凭据在本地 `.env`，不要提交）
+- Windows 任务计划程序（调度模块待接入）
 
-## 当前能力
-- 总览数据卡片、低库存计数和任务/数据接入状态
-- 导入 GIGA 收藏夹库存 CSV、搜索和浏览产品
-- 建立 Listing 草稿、生成规则草稿、编辑、审核通过/退回、导出通过数据 CSV
-- 展示选品、供应商、采集和 Windows 调度模块的待接入状态
+## 当前数据与页面
 
-## 真实接入待补
-文档明确指出仍需 GIGA 库存 API 字段明细、监控类目清单、正式模板/业务规则及紫鸟连接配置。当前 Listing 生成是本地规则草稿，不调用大模型；导出为通用 CSV，未冒充 HD/Lowes 官方模板文件。Windows 任务计划程序注册尚未执行。
+- 总览展示收藏夹商品数、低库存 SKU 数、快照时间和独立类目分区；每个类目均可单独浏览。
+- 商品表展示 Buyer 可用量、Buyer 预估量、供应商可用量、供货价及 GIGA 类目路径。库存口径分开保存，不合并成一个模糊数值。
+- 本地 SQLite 已完成生产账号全量同步：8,347 条有效 SKU，101 个末级类目分区；库存同步覆盖 8,347 条，价格覆盖 8,344 条。
+- 其中 200 条商品详情在同步期间未能取得类目详情，暂列“待分类”；可再次同步补齐。GIGA 商品列表接口返回 8,350 条，其中 3 条无有效 SKU 编码，无法作为商品记录导入。
+- 旧有 179 条沙盒库存已从当前工作库清理；清理前的本地数据库备份为 `data-before-cleanup.db`（忽略、不纳入 Git）。
+
+## 其他模块
+
+Listing 草稿、审核、导出等后端能力保留。AI 选品、Windows 计划任务等页面目前作为后续扩展入口。
+
+## Git 版本保护
+
+每次调整前端页面或后端数据库设计前，先提交当前版本作为恢复点。`.env`、SQLite 数据库、导出数据和本地备份均由 `.gitignore` 排除。
