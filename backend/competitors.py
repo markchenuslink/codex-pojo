@@ -32,6 +32,7 @@ class Capture(Base):
     data: Mapped[str] = mapped_column(Text, default='[]')
     url: Mapped[str] = mapped_column(Text, default='')
     giga_category: Mapped[str] = mapped_column(String, default='')
+    checkpoint: Mapped[str] = mapped_column(Text, default='')
 
 class CollectionSchedule(Base):
     __tablename__ = 'competitor_schedules'
@@ -49,6 +50,8 @@ with engine.begin() as conn:
     for table in ('competitor_captures', 'competitor_schedules'):
         if 'giga_category' not in {c['name'] for c in inspect(conn).get_columns(table)}:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN giga_category VARCHAR NOT NULL DEFAULT ''"))
+    if 'checkpoint' not in {c['name'] for c in inspect(conn).get_columns('competitor_captures')}:
+        conn.execute(text("ALTER TABLE competitor_captures ADD COLUMN checkpoint TEXT NOT NULL DEFAULT ''"))
 with SessionLocal() as db:
     for interrupted in db.scalars(select(Capture).where(Capture.status == '运行中')).all():
         interrupted.status = '不完整'
@@ -208,9 +211,17 @@ def get_client_status():
     except (OSError, subprocess.SubprocessError, ValueError): return {'state': 'error', 'message': '无法检查紫鸟客户端，请检查 CLI 安装'}
 
 def cli(*args, json_result=True, timeout=100):
-    proc = subprocess.run(cli_command() + list(args), capture_output=True, text=True,
-                          encoding='utf-8', errors='replace', timeout=timeout)
-    if proc.returncode: raise ValueError((proc.stdout or proc.stderr or '紫鸟命令失败')[:2000])
+    # Only repeat explicitly rejected read-only operations; never replay an uncertain store open or navigation.
+    safe = args[:2] in (('session', 'start'), ('page', 'list'), ('page', 'exec'), ('page', 'wait-element'), ('page', 'scroll')) or (args[:2] == ('page', 'visit') and '--new-page' not in args)
+    for attempt in range(4):
+        proc = subprocess.run(cli_command() + list(args), capture_output=True, text=True,
+                              encoding='utf-8', errors='replace', timeout=timeout)
+        output = proc.stdout or proc.stderr or '紫鸟命令失败'
+        dependency_failed = 'session_dependency_unavailable' in output
+        if dependency_failed and safe and attempt < 3:
+            time.sleep((2, 5, 10)[attempt]); continue
+        break
+    if proc.returncode or dependency_failed: raise ValueError(output[:2000])
     if not json_result: return None
     start = proc.stdout.find('{')
     if start < 0: raise ValueError('紫鸟 CLI 未返回 JSON：' + proc.stdout[:500])
@@ -236,6 +247,9 @@ def run_category(capture_id, category):
     with SessionLocal() as db:
         row = db.get(Capture, capture_id)
         try:
+            items = {item['product_id']: item for item in json.loads(row.data) if item.get('product_id')}
+            checkpoint = json.loads(row.checkpoint)
+            if checkpoint['category'] != category: raise ValueError('任务断点与类目不匹配')
             ensure_client()
             session = nested(cli('session', 'start', '--agent', 'other', '--model', 'other',
                                  '--summary', 'Home Depot 浴室柜类目采集'), 'cli_session_id')
@@ -257,8 +271,10 @@ def run_category(capture_id, category):
                 target = buyer[0]['targetId']
             row.target_id = target; db.commit()
             branches = ['with-tops', 'without-tops'] if category == 'bathroom-vanities' else [category]
-            branch_index = 0; branch = branches[branch_index]; branch_ids = set(); count_mismatch = False
-            url = CATEGORIES[branch][1]; visited = set(); page_number = 0; expected_start = 1; initial_total = None
+            branch_index = checkpoint['branch_index']; branch = branches[branch_index]
+            branch_ids = set(checkpoint['branch_ids']); count_mismatch = checkpoint['count_mismatch']
+            url = checkpoint['url']; visited = set(checkpoint['visited']); page_number = checkpoint['page_number']
+            expected_start = checkpoint['expected_start']; initial_total = checkpoint['initial_total']
             while url:
                 parsed = urlparse(url)
                 if parsed.scheme != 'https' or parsed.hostname not in ('homedepot.com','www.homedepot.com') or parsed.path != urlparse(CATEGORIES[branch][1]).path:
@@ -305,11 +321,10 @@ def run_category(capture_id, category):
                     item['captured_at'] = datetime.now(timezone.utc).isoformat()
                     item['source_category'] = branch
                     branch_ids.add(item['product_id'])
-                    items.setdefault(item['product_id'], item)
+                    items[item['product_id']] = item
                 page_number += 1; expected_start = end+1
                 row.url = CATEGORIES[category][1]; row.data = json.dumps(list(items.values()), ensure_ascii=False)
                 row.status = '运行中'; row.error = f'{CATEGORIES[branch][0]}：第 {page_number} 页，页面范围 {start}-{end} / {total}，去重 {len(items)} 条'
-                db.commit()
                 if end >= total:
                     if len(branch_ids) != total: raise ValueError(f'网站显示 {total} 条，但该分支去重后仅 {len(branch_ids)} 条，可能有重复或遗漏')
                     branch_index += 1
@@ -320,6 +335,8 @@ def run_category(capture_id, category):
                 else:
                     url = result.get('next')
                     if not url: raise ValueError(f'网站未提供下一页，已读取至 {end} / {total}，结果不完整')
+                row.checkpoint = json.dumps({'category': category, 'branch_index': branch_index, 'branch_ids': list(branch_ids), 'count_mismatch': count_mismatch, 'url': url, 'visited': list(visited), 'page_number': page_number, 'expected_start': expected_start, 'initial_total': initial_total})
+                db.commit()
                 time.sleep(1)
             row.status = '不完整' if count_mismatch else '完成'; row.error = f'完成 {page_number} 页，去重 {len(items)} 条' + ('；页面卡片数与分页口径不同，需核实完整性' if count_mismatch else '')
         except Exception as exc:
@@ -337,7 +354,8 @@ def create_category_run(req: CategoryRequest):
     if not lock.acquire(blocking=False): raise HTTPException(409, '已有采集任务运行中')
     try:
         with SessionLocal() as db:
-            row = Capture(store_id='27090304716803', session_id='', target_id='', giga_category=req.giga_category,
+            initial = {'category': req.category, 'branch_index': 0, 'branch_ids': [], 'count_mismatch': False, 'url': CATEGORIES['with-tops' if req.category == 'bathroom-vanities' else req.category][1], 'visited': [], 'page_number': 0, 'expected_start': 1, 'initial_total': None}
+            row = Capture(store_id='27090304716803', session_id='', target_id='', giga_category=req.giga_category, checkpoint=json.dumps(initial),
                           created_at=datetime.now(timezone.utc).isoformat(), status='运行中', url=CATEGORIES[req.category][1])
             db.add(row); db.commit(); db.refresh(row); capture_id = row.id
         threading.Thread(target=run_category, args=(capture_id, req.category), daemon=True).start()
@@ -404,6 +422,24 @@ def create_capture(req: CaptureRequest):
         lock.release()
         raise
 
+@router.post('/captures/{capture_id}/resume')
+def resume_capture(capture_id: int):
+    if not lock.acquire(blocking=False): raise HTTPException(409, '已有采集任务运行中')
+    try:
+        with SessionLocal() as db:
+            row = db.get(Capture, capture_id)
+            if not row: raise HTTPException(404, '采集记录不存在')
+            if row.status not in ('失败', '不完整'): raise HTTPException(409, '仅可续采失败或不完整的任务')
+            if not row.checkpoint: raise HTTPException(409, '旧任务没有分页断点，无法安全续采；请新建任务')
+            try: checkpoint = json.loads(row.checkpoint); category = checkpoint['category']
+            except (ValueError, KeyError, TypeError): raise HTTPException(409, '任务断点损坏，无法续采')
+            if category not in CATEGORIES or not checkpoint.get('url'): raise HTTPException(409, '任务没有可继续的分页断点')
+            row.status = '运行中'; row.error = '正在从上次完成的页面继续'; db.commit()
+        threading.Thread(target=run_category, args=(capture_id, category), daemon=True).start()
+        return {'id': capture_id}
+    except Exception:
+        lock.release(); raise
+
 @router.get('/captures')
 def list_captures():
     with SessionLocal() as db:
@@ -412,7 +448,7 @@ def list_captures():
         for r in rows:
             items = json.loads(r.data)
             result.append({'id': r.id, 'created_at': r.created_at, 'status': r.status, 'error': r.error,
-                           'url': r.url, 'items': items[:100], 'count': len(items), 'store_id': r.store_id, 'giga_category': r.giga_category})
+                           'url': r.url, 'items': items[:100], 'count': len(items), 'store_id': r.store_id, 'giga_category': r.giga_category, 'can_resume': bool(r.checkpoint and json.loads(r.checkpoint).get('url'))})
         return result
 
 @router.delete('/captures/{capture_id}')
