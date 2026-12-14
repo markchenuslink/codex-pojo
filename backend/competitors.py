@@ -75,7 +75,7 @@ SCRIPT = r'''(() => {
    const text = card.innerText.trim(), rating = text.match(/\((\d(?:\.\d)?)\s*\/\s*([\d,]+)\)/);
    const price = card.querySelector('#standard-price')?.innerText.replace(/\s/g,'').match(/\$([\d,]+)\.(\d{2})/);
    const title = card.querySelector('[data-testid="attribute-product-label"]')?.innerText.trim() || null;
-   items.push({product_id:m[1], url:u.origin+u.pathname, title, brand:card.querySelector('[data-testid="attribute-brandname-inline"]')?.innerText.trim()||null, model:text.match(/Model#\s*([^\n]+)/)?.[1]||null, price:price ? Number((price[1]+'.'+price[2]).replace(/,/g,'')) : null, rating:rating ? Number(rating[1]) : null, reviews:rating ? Number(rating[2].replace(/,/g,'')) : null, sponsored:/\bSponsored\b/i.test(text), text:text.slice(0,3000), image_url:card.querySelector('[data-testid="product-image__wrapper"] img')?.src||null, position:items.length+1});
+   items.push({product_id:m[1], url:u.origin+u.pathname, title, brand:card.querySelector('[data-testid="attribute-brandname-inline"]')?.innerText.trim()||null, model:text.match(/Model#\s*([^\n]+)/)?.[1]||null, price:price ? Number((price[1]+'.'+price[2]).replace(/,/g,'')) : null, rating:rating ? Number(rating[1]) : null, reviews:rating ? Number(rating[2].replace(/,/g,'')) : null, sponsored:/\bSponsored\b/i.test(text), text:text.slice(0,3000), image_url:card.querySelector('[data-testid="product-image__wrapper"] img')?.src||null, position:Number(card.getAttribute('clickid')?.match(/ProductPod-_-([0-9]+)-_-/)?.[1])||items.length+1});
  }
  const range = document.body.innerText.match(/Viewing\s+([\d,]+)\s*[-–]\s*([\d,]+)\s+of\s+([\d,]+)/i);
  const next = document.querySelector('a[aria-label="Skip to Next Page"]');
@@ -83,6 +83,7 @@ SCRIPT = r'''(() => {
 })()'''
 
 CATEGORIES = {
+    'bathroom-vanities': ('浴室柜', 'https://www.homedepot.com/b/Bath-Bathroom-Vanities-Bathroom-Vanities-with-Tops/N-5yc1vZcfw5'),
     'with-tops': ('浴室柜（带台面）', 'https://www.homedepot.com/b/Bath-Bathroom-Vanities-Bathroom-Vanities-with-Tops/N-5yc1vZcfw5'),
     'without-tops': ('浴室柜（不带台面）', 'https://www.homedepot.com/b/Bath-Bathroom-Vanities-Bathroom-Vanities-without-Tops/N-5yc1vZcfv9'),
 }
@@ -99,6 +100,11 @@ def validate_giga_category(name: str):
         if not db.scalar(select(Product.id).where(Product.category == name).limit(1)):
             raise HTTPException(400, '请选择现有 GIGA 商品类目')
 
+def validate_category_mapping(category: str, giga_category: str):
+    validate_giga_category(giga_category)
+    if category == 'bathroom-vanities' and giga_category != 'Bathroom Vanities':
+        raise HTTPException(400, '目前仅支持将 Home Depot 浴室柜采集关联到 GIGA Bathroom Vanities')
+
 @router.get('/schedules')
 def list_schedules():
     with SessionLocal() as db:
@@ -109,7 +115,7 @@ def list_schedules():
 @router.post('/schedules')
 def create_schedule(req: ScheduleRequest):
     if req.platform != 'homedepot' or req.category not in CATEGORIES: raise HTTPException(400, '不支持该平台或类目')
-    validate_giga_category(req.giga_category)
+    validate_category_mapping(req.category, req.giga_category)
     try: start = datetime.fromisoformat(req.start_at)
     except ValueError: raise HTTPException(400, '开始时间格式无效')
     if start.tzinfo is not None: raise HTTPException(400, '请使用本机时间')
@@ -218,42 +224,72 @@ def run_category(capture_id, category):
                 if len(buyer) != 1: raise ValueError('无法唯一定位新建的买家标签页')
                 target = buyer[0]['targetId']
             row.target_id = target; db.commit()
-            url = CATEGORIES[category][1]; visited = set(); page_number = 0; expected_start = 1; initial_total = None
+            branches = ['with-tops', 'without-tops'] if category == 'bathroom-vanities' else [category]
+            branch_index = 0; branch = branches[branch_index]; branch_ids = set(); count_mismatch = False
+            url = CATEGORIES[branch][1]; visited = set(); page_number = 0; expected_start = 1; initial_total = None
             while url:
                 parsed = urlparse(url)
-                if parsed.scheme != 'https' or parsed.hostname not in ('homedepot.com','www.homedepot.com') or parsed.path != urlparse(CATEGORIES[category][1]).path:
+                if parsed.scheme != 'https' or parsed.hostname not in ('homedepot.com','www.homedepot.com') or parsed.path != urlparse(CATEGORIES[branch][1]).path:
                     raise ValueError('分页链接超出指定类目，已停止')
                 if url in visited: raise ValueError('分页链接重复，已停止')
                 visited.add(url)
                 cli('page', 'visit', '--store-id', store, '--session', session, '--target-id', target,
                     '--url', url, '--wait-until', 'domcontentloaded', '--timeout', '45000', json_result=False)
-                cli('page', 'scroll', '--store-id', store, '--session', session, '--target-id', target,
-                    '--y', '12000', json_result=False)
-                time.sleep(2)
+                cli('page', 'wait-element', '--store-id', store, '--session', session, '--target-id', target,
+                    '--selector', '[data-testid="product-pod"][clickid*="ProductListing"]', '--timeout', '30000', json_result=False)
                 encoded = base64.b64encode(SCRIPT.encode('utf-8')).decode('ascii')
-                result = nested(cli('page', 'exec', '--store-id', store, '--session', session,
-                                    '--target-id', target, '--base64', encoded), 'result')
+                page_items = {}; result = None; page_range = None; next_url = None
+                for step in range(13):
+                    if step:
+                        cli('page', 'scroll', '--store-id', store, '--session', session, '--target-id', target,
+                            '--y', '900', json_result=False)
+                        time.sleep(0.3)
+                    result = nested(cli('page', 'exec', '--store-id', store, '--session', session,
+                                        '--target-id', target, '--base64', encoded), 'result')
+                    if not isinstance(result, dict): continue
+                    page_range = result.get('range') or page_range
+                    next_url = result.get('next') or next_url
+                    for product in result.get('items', []): page_items[product['product_id']] = product
+                if isinstance(result, dict):
+                    result['items'] = sorted(page_items.values(), key=lambda item: item['position'])
+                    result['range'] = page_range; result['next'] = next_url
                 if not isinstance(result, dict) or not result.get('range'): raise ValueError('未找到分页范围，页面可能被拦截或结构已变化')
                 start, end, total = result['range']
                 if initial_total is None: initial_total = total
                 elif total != initial_total: raise ValueError(f'网站结果总数从 {initial_total} 变化到 {total}，无法确认快照完整性')
                 if start != expected_start or end < start: raise ValueError(f'分页范围异常：{start}-{end}，预期从 {expected_start} 开始')
                 records = result.get('items', [])
-                if len(records) != end-start+1: raise ValueError(f'第 {page_number+1} 页应有 {end-start+1} 条，实际识别 {len(records)} 条；已停止，等待检查')
+                if len(records) < end-start+1:
+                    for item in records:
+                        item['position'] += start-1
+                        item['captured_at'] = datetime.now(timezone.utc).isoformat()
+                        item['source_category'] = branch
+                        items.setdefault(item['product_id'], item)
+                    row.data = json.dumps(list(items.values()), ensure_ascii=False); db.commit()
+                    raise ValueError(f'第 {page_number+1} 页应有至少 {end-start+1} 条，实际识别 {len(records)} 条；已保存已读取商品，请检查紫鸟页面滚动能力')
+                if len(records) != end-start+1: count_mismatch = True
                 for item in records:
                     item['position'] += start-1
+                    item['captured_at'] = datetime.now(timezone.utc).isoformat()
+                    item['source_category'] = branch
+                    branch_ids.add(item['product_id'])
                     items.setdefault(item['product_id'], item)
                 page_number += 1; expected_start = end+1
                 row.url = CATEGORIES[category][1]; row.data = json.dumps(list(items.values()), ensure_ascii=False)
-                row.status = '运行中'; row.error = f'{CATEGORIES[category][0]}：第 {page_number} 页，页面范围 {start}-{end} / {total}，去重 {len(items)} 条'
+                row.status = '运行中'; row.error = f'{CATEGORIES[branch][0]}：第 {page_number} 页，页面范围 {start}-{end} / {total}，去重 {len(items)} 条'
                 db.commit()
-                if end >= total: url = None
+                if end >= total:
+                    if len(branch_ids) != total: raise ValueError(f'网站显示 {total} 条，但该分支去重后仅 {len(branch_ids)} 条，可能有重复或遗漏')
+                    branch_index += 1
+                    if branch_index < len(branches):
+                        branch = branches[branch_index]; url = CATEGORIES[branch][1]
+                        expected_start = 1; initial_total = None; branch_ids = set()
+                    else: url = None
                 else:
                     url = result.get('next')
                     if not url: raise ValueError(f'网站未提供下一页，已读取至 {end} / {total}，结果不完整')
                 time.sleep(1)
-            if len(items) != total: raise ValueError(f'网站显示 {total} 条，但去重后仅 {len(items)} 条，可能有重复或遗漏')
-            row.status = '完成'; row.error = f'完成 {page_number} 页，去重 {len(items)} 条；网站显示 {total} 条'
+            row.status = '不完整' if count_mismatch else '完成'; row.error = f'完成 {page_number} 页，去重 {len(items)} 条' + ('；页面卡片数与分页口径不同，需核实完整性' if count_mismatch else '')
         except Exception as exc:
             row.status = '不完整' if items else '失败'; row.error = str(exc)[:2000]
         finally:
@@ -265,7 +301,7 @@ def run_category(capture_id, category):
 @router.post('/category-runs')
 def create_category_run(req: CategoryRequest):
     if req.category not in CATEGORIES: raise HTTPException(400, '请选择有效的浴室柜子类目')
-    validate_giga_category(req.giga_category)
+    validate_category_mapping(req.category, req.giga_category)
     if not lock.acquire(blocking=False): raise HTTPException(409, '已有采集任务运行中')
     try:
         with SessionLocal() as db:
@@ -377,9 +413,25 @@ def category_items(giga_category: str, page: int = 1, size: int = 100, min_price
                 if item.get('product_id') in seen_products: continue
                 seen_products.add(item.get('product_id'))
                 item['capture_id'] = row.id
+                item.setdefault('captured_at', row.created_at)
+                item['capture_status'] = row.status
                 items.append(item)
         items = [item for item in items if item_matches(item, min_price, max_price, min_rating, min_reviews)]
         return {'total': len(items), 'items': items[(page-1)*size:page*size], 'sources': sources}
+
+@router.get('/history/{product_id}')
+def product_history(product_id: str, giga_category: str):
+    validate_giga_category(giga_category)
+    with SessionLocal() as db:
+        rows = db.scalars(select(Capture).where(Capture.giga_category == giga_category).order_by(Capture.id)).all()
+        points = []
+        for row in rows:
+            item = next((x for x in json.loads(row.data) if x.get('product_id') == product_id), None)
+            if item:
+                points.append({'capture_id': row.id, 'captured_at': item.get('captured_at') or row.created_at,
+                               'status': row.status, 'source': item.get('source_category') or row.url,
+                               'price': item.get('price'), 'rating': item.get('rating'), 'reviews': item.get('reviews')})
+        return {'product_id': product_id, 'points': points}
 
 def item_matches(item, min_price, max_price, min_rating, min_reviews):
     for field, threshold, op in [('price', min_price, 'min'), ('price', max_price, 'max'), ('rating', min_rating, 'min'), ('reviews', min_reviews, 'min')]:
@@ -395,6 +447,8 @@ def capture_items(capture_id: int, page: int = 1, size: int = 100, min_price: fl
         row = db.get(Capture, capture_id)
         if not row: raise HTTPException(404, '任务不存在')
         items = json.loads(row.data)
+        for item in items:
+            item.setdefault('captured_at', row.created_at)
         items = [item for item in items if item_matches(item, min_price, max_price, min_rating, min_reviews)]
         return {'total': len(items), 'items': items[(page-1)*size:page*size]}
 
