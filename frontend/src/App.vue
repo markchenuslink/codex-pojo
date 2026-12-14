@@ -8,6 +8,14 @@ const active = ref('总览'), treeOpen = ref(false)
 const overview = ref<any>({ products: 0, low_stock: 0, categories: [] })
 const categories = ref<any[]>([]), products = ref<any[]>([]), q = ref(''), busy = ref(false)
 const result = ref<any>(null), page = ref(1), total = ref(0)
+const captures = ref<any[]>([]), captureForm = reactive({ store_id: '27090304716803', session_id: '', target_id: '' }), captureError = ref(''), captureBusy = ref(false)
+async function loadCaptures() { try { captures.value = (await api.get('/competitors/captures')).data } catch (e: any) { captureError.value = e.response?.data?.detail || e.message } }
+async function capturePage() {
+  captureBusy.value = true; captureError.value = ''
+  try { await api.post('/competitors/captures', captureForm); await loadCaptures() }
+  catch (e: any) { captureError.value = e.response?.data?.detail || e.message }
+  finally { captureBusy.value = false }
+}
 const filters = reactive({ category: '', stockStatus: '', minStock: undefined as number | undefined, maxStock: undefined as number | undefined })
 const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods], ['AI 选品', TrendCharts], ['选品库', CollectionTag], ['Listing 审核', EditPen], ['供应商', Shop], ['采集任务', Refresh], ['任务调度', Clock], ['设置', Setting]] as any[])
 const isCategory = computed(() => categories.value.some(c => c.name === active.value))
@@ -27,6 +35,7 @@ function selectCategory(name: string) { active.value = name; filters.category = 
 function selectMenu(name: string) {
   if (name === '全部产品') { treeOpen.value = !treeOpen.value; active.value = '全部产品'; filters.category = ''; page.value = 1; q.value = ''; loadProducts(); return }
   active.value = name
+  if (name === '采集任务' || name === 'AI 选品') loadCaptures()
   if (name === '总览') { filters.category = ''; page.value = 1; loadProducts() }
 }
 function applyFilters() { active.value = '全部产品'; page.value = 1; loadProducts() }
@@ -90,6 +99,21 @@ onMounted(load)
             <el-table-column label="24h库存变化" width="110"><template #default="s"><el-tag v-if="s.row.stock_changes['24h'] != null" :type="deltaType(s.row.stock_changes['24h'])">{{ delta(s.row.stock_changes['24h']) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column label="3天库存变化" width="110"><template #default="s"><el-tag v-if="s.row.stock_changes['3d'] != null" :type="deltaType(s.row.stock_changes['3d'])">{{ delta(s.row.stock_changes['3d']) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column label="近一周库存变化" width="125"><template #default="s"><el-tag v-if="s.row.stock_changes['7d'] != null" :type="deltaType(s.row.stock_changes['7d'])">{{ delta(s.row.stock_changes['7d']) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column label="近一月库存变化" width="125"><template #default="s"><el-tag v-if="s.row.stock_changes['30d'] != null" :type="deltaType(s.row.stock_changes['30d'])">{{ delta(s.row.stock_changes['30d']) }}</el-tag><span v-else>—</span></template></el-table-column>
             <el-table-column prop="seller_available" label="供应商可用" width="110"><template #default="s">{{ s.row.seller_available ?? '—' }}</template></el-table-column><el-table-column prop="price" label="GIGA专享价 USD" width="130"><template #default="s">{{ money(s.row.price) }}</template></el-table-column><el-table-column prop="discounted_price" label="折扣后价格 USD" width="140"><template #default="s"><el-tag v-if="s.row.discounted_price != null" type="warning" effect="light">折后 {{ money(s.row.discounted_price) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column label="近一周价格变化" width="135"><template #default="s"><el-tag v-if="s.row.price_change_7d != null" :type="s.row.price_change_7d > 0 ? 'danger' : s.row.price_change_7d < 0 ? 'success' : 'info'">{{ percent(s.row.price_change_7d) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column prop="seller" label="供应商店铺" width="135"/><el-table-column prop="updated" label="产品更新时间" width="180"/></el-table>
           <div class="pager"><span>共 {{ total.toLocaleString() }} 条</span><el-pagination v-model:current-page="page" :page-size="100" :total="total" layout="prev, pager, next" @current-change="loadProducts" /></div>
+        </template>
+        <template v-else-if="active === '采集任务' || active === 'AI 选品'">
+          <el-alert title="当前为单页试采：请先在紫鸟店铺打开 Home Depot 浴室柜搜索页。结果尚未验证分页完整性，不能用于销量或下架判断。" type="warning" :closable="false" show-icon />
+          <div v-if="active === '采集任务'" class="filter-bar" style="margin-top:20px">
+            <el-input v-model="captureForm.session_id" placeholder="紫鸟 CLI 任务会话 ID" style="width:230px" />
+            <el-input v-model="captureForm.store_id" placeholder="紫鸟店铺 ID" style="width:180px" />
+            <el-input v-model="captureForm.target_id" placeholder="Home Depot 标签页 ID" style="width:220px" />
+            <el-button type="primary" :loading="captureBusy" :disabled="!captureForm.session_id || !captureForm.store_id || !captureForm.target_id" @click="capturePage">采集当前页</el-button>
+            <el-button @click="loadCaptures">刷新状态</el-button>
+          </div>
+          <el-alert v-if="captureError" :title="captureError" type="error" :closable="false" />
+          <div class="sectionhead"><div><h2>采集记录</h2><p>记录保存于本机，点击刷新查看任务结果；时间为 UTC。</p></div></div>
+          <el-table :data="captures" stripe><el-table-column prop="id" label="任务" width="70"/><el-table-column prop="created_at" label="采集时间 UTC" width="230"/><el-table-column prop="status" label="状态" width="110"/><el-table-column label="商品数" width="90"><template #default="s">{{ s.row.items.length }}</template></el-table-column><el-table-column prop="url" label="页面" show-overflow-tooltip/><el-table-column prop="error" label="错误" show-overflow-tooltip/></el-table>
+          <div class="sectionhead"><div><h2>最近一次试采商品</h2><p>原始卡片文本供人工核对，不代表完整竞品分析。</p></div></div>
+          <el-table :data="captures.find(c => c.status === '试采完成')?.items || []" stripe><el-table-column prop="position" label="位置" width="65"/><el-table-column prop="product_id" label="商品 ID" width="115"/><el-table-column prop="brand" label="品牌" width="135"/><el-table-column prop="title" label="标题" min-width="230" show-overflow-tooltip/><el-table-column prop="model" label="型号" width="130"/><el-table-column label="价格" width="90"><template #default="s">{{ money(s.row.price) }}</template></el-table-column><el-table-column prop="rating" label="评分" width="70"/><el-table-column prop="reviews" label="评论" width="75"/><el-table-column label="广告" width="65"><template #default="s">{{ s.row.sponsored == null ? '—' : s.row.sponsored ? '是' : '否' }}</template></el-table-column><el-table-column prop="text" label="卡片原文" min-width="200" show-overflow-tooltip/><el-table-column label="链接" width="75"><template #default="s"><a :href="s.row.url" target="_blank" rel="noopener noreferrer">查看</a></template></el-table-column></el-table>
         </template>
         <div v-else class="empty"><el-icon><TrendCharts /></el-icon><h2>{{ active }}</h2><p>全量多类目数据底座已就绪，可按需扩展此业务模块。</p></div>
       </section>

@@ -279,3 +279,6 @@ def giga_sync_full(s:Session=Depends(db)):
  s.commit()
  return {'environment':GIGA_ENV,'total_favorites':len(skus),'synced':len(skus),'categories':len({p.category for p in bysku.values()}),'stock_updated':sum(p.stock is not None for p in bysku.values()),'prices_updated':sum(p.price is not None for p in bysku.values()),'snapshot_time':now,'errors':errors[:10]}
 
+
+from backend.competitors import router as competitors_router
+app.include_router(competitors_router)

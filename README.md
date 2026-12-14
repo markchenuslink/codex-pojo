@@ -25,6 +25,8 @@
 
 ## 其他模块
 
+Home Depot 单页试采：在紫鸟创建 CLI 任务会话（`ziniao-cli session start --agent codex --model other --summary "Home Depot 竞品试采"`），打开已授权店铺的浴室柜搜索页，用 `ziniao-cli page list --session <会话ID> --store-id <店铺ID>` 查看标签 ID；在“采集任务”输入会话、店铺和标签 ID 后点击采集并刷新状态。试采仅保存当前页可识别的商品链接和卡片文本，非完整快照；需在实际页面验证解析效果。会话结束后按 CLI 规范结束任务会话。请勿将账号密码填入页面。
+
 Listing 草稿、审核、导出等后端能力保留。AI 选品、Windows 计划任务等页面目前作为后续扩展入口。
 
 ## Git 版本保护
