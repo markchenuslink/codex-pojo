@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, computed, reactive } from 'vue'
 import axios from 'axios'
 import { DataBoard, Goods, Refresh, Search, Setting, TrendCharts, Box, Clock, Shop, EditPen, CollectionTag, ArrowDown, ArrowRight } from '@element-plus/icons-vue'
 
@@ -8,6 +8,7 @@ const active = ref('总览'), treeOpen = ref(false)
 const overview = ref<any>({ products: 0, low_stock: 0, categories: [] })
 const categories = ref<any[]>([]), products = ref<any[]>([]), q = ref(''), busy = ref(false)
 const result = ref<any>(null), page = ref(1), total = ref(0)
+const filters = reactive({ category: '', stockStatus: '', minStock: undefined as number | undefined, maxStock: undefined as number | undefined })
 const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods], ['AI 选品', TrendCharts], ['选品库', CollectionTag], ['Listing 审核', EditPen], ['供应商', Shop], ['采集任务', Refresh], ['任务调度', Clock], ['设置', Setting]] as any[])
 const isCategory = computed(() => categories.value.some(c => c.name === active.value))
 
@@ -17,17 +18,23 @@ async function load() {
   await loadProducts()
 }
 async function loadProducts() {
-  const cat = active.value === '全部产品' || active.value === '总览' ? '' : active.value
-  const r = await api.get('/products', { params: { q: q.value, category: cat, page: page.value, size: 100 } })
+  const navCategory = isCategory.value ? active.value : ''
+  const r = await api.get('/products', { params: { q: q.value, category: filters.category || navCategory, stock_status: filters.stockStatus, min_stock: filters.minStock, max_stock: filters.maxStock, page: page.value, size: 100 } })
   products.value = r.data.items
   total.value = r.data.total
 }
-function selectCategory(name: string) { active.value = name; treeOpen.value = true; page.value = 1; q.value = ''; loadProducts() }
+function selectCategory(name: string) { active.value = name; filters.category = name; treeOpen.value = true; page.value = 1; q.value = ''; loadProducts() }
 function selectMenu(name: string) {
-  if (name === '全部产品') { treeOpen.value = !treeOpen.value; active.value = '全部产品'; page.value = 1; q.value = ''; loadProducts(); return }
+  if (name === '全部产品') { treeOpen.value = !treeOpen.value; active.value = '全部产品'; filters.category = ''; page.value = 1; q.value = ''; loadProducts(); return }
   active.value = name
-  if (name === '总览') { page.value = 1; loadProducts() }
+  if (name === '总览') { filters.category = ''; page.value = 1; loadProducts() }
 }
+function applyFilters() { active.value = '全部产品'; page.value = 1; loadProducts() }
+function resetFilters() { filters.category = ''; filters.stockStatus = ''; filters.minStock = undefined; filters.maxStock = undefined; q.value = ''; page.value = 1; active.value = '全部产品'; loadProducts() }
+function money(value: number | null | undefined) { return value == null ? '—' : '$' + Number(value).toFixed(2) }
+function delta(value: number | null | undefined) { return value == null ? '—' : (value > 0 ? '+' : '') + value }
+function deltaType(value: number | null | undefined) { return value == null || value === 0 ? 'info' : value < 0 ? 'danger' : 'success' }
+function percent(value: number | null | undefined) { return value == null ? '—' : (value > 0 ? '+' : '') + value.toFixed(1) + '%' }
 async function sync() {
   busy.value = true; result.value = null
   try { result.value = (await api.post('/giga/sync/full', {}, { timeout: 1200000 })).data; await load() }
@@ -73,7 +80,15 @@ onMounted(load)
 
         <template v-else-if="isCategory || active === '全部产品'">
           <div class="toolbar"><div><h2>{{ active === '全部产品' ? '全量收藏夹商品' : active }}</h2><p>{{ total.toLocaleString() }} 个 SKU · 每页 100 条</p></div><el-input v-model="q" placeholder="搜索 SKU / 产品名称" :prefix-icon="Search" clearable @input="page = 1; loadProducts()" style="width: 300px" /></div>
-          <el-table :data="products" stripe height="calc(100vh - 285px)"><el-table-column label="首页图" width="86"><template #default="s"><el-image v-if="s.row.image_url" class="product-thumb" :src="s.row.image_url" fit="contain" :preview-src-list="[s.row.image_url]" preview-teleported/><div v-else class="thumb-empty">无图片</div></template></el-table-column><el-table-column prop="sku" label="SKU" width="155"/><el-table-column prop="name" label="产品名称" min-width="260" show-overflow-tooltip/><el-table-column prop="category_path" label="完整类目路径" width="220" show-overflow-tooltip/><el-table-column prop="buyer_available" label="Buyer 可用" width="105"><template #default="s">{{ s.row.buyer_available ?? '—' }}</template></el-table-column><el-table-column prop="buyer_estimated" label="Buyer 预估" width="105"><template #default="s">{{ s.row.buyer_estimated ?? '—' }}</template></el-table-column><el-table-column prop="seller_available" label="供应商可用" width="115"><template #default="s"><el-tag v-if="s.row.seller_available != null" :type="s.row.seller_available < 20 ? 'danger' : 'success'">{{ s.row.seller_available }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column prop="price" label="供货价 USD" width="125"><template #default="s">{{ s.row.price == null ? '—' : '$' + Number(s.row.price).toFixed(2) }}</template></el-table-column><el-table-column prop="seller" label="供应商店铺" width="135"/><el-table-column prop="updated" label="产品更新时间" width="180"/></el-table>
+          <div class="filter-bar">
+            <el-select v-model="filters.category" placeholder="全部类目" clearable filterable style="width:210px"><el-option v-for="c in categories" :key="c.name" :label="`${c.name} (${c.count})`" :value="c.name" /></el-select>
+            <el-select v-model="filters.stockStatus" placeholder="全部库存状态" clearable style="width:160px"><el-option label="有库存（≥20）" value="in_stock"/><el-option label="低库存（1–19）" value="low_stock"/><el-option label="无库存" value="out_of_stock"/></el-select>
+            <el-input-number v-model="filters.minStock" :min="0" :controls="false" placeholder="最低可用" style="width:130px"/><el-input-number v-model="filters.maxStock" :min="0" :controls="false" placeholder="最高可用" style="width:130px"/>
+            <el-button type="primary" :icon="Search" @click="applyFilters">筛选</el-button><el-button @click="resetFilters">重置</el-button>
+          </div>
+          <el-table :data="products" stripe height="calc(100vh - 380px)"><el-table-column label="首页图" width="86"><template #default="s"><el-image v-if="s.row.image_url" class="product-thumb" :src="s.row.image_url" fit="contain" :preview-src-list="[s.row.image_url]" preview-teleported/><div v-else class="thumb-empty">无图片</div></template></el-table-column><el-table-column prop="sku" label="SKU" width="145"/><el-table-column prop="name" label="产品名称" min-width="240" show-overflow-tooltip/><el-table-column prop="category_path" label="完整类目路径" width="220" show-overflow-tooltip/><el-table-column prop="stock" label="当前可用" width="100"><template #default="s"><b>{{ s.row.stock ?? '—' }}</b></template></el-table-column><el-table-column prop="buyer_available" label="Buyer 可用" width="100"><template #default="s">{{ s.row.buyer_available ?? '—' }}</template></el-table-column><el-table-column prop="buyer_estimated" label="Buyer 预估" width="100"><template #default="s">{{ s.row.buyer_estimated ?? '—' }}</template></el-table-column>
+            <el-table-column label="24h库存变化" width="110"><template #default="s"><el-tag v-if="s.row.stock_changes['24h'] != null" :type="deltaType(s.row.stock_changes['24h'])">{{ delta(s.row.stock_changes['24h']) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column label="3天库存变化" width="110"><template #default="s"><el-tag v-if="s.row.stock_changes['3d'] != null" :type="deltaType(s.row.stock_changes['3d'])">{{ delta(s.row.stock_changes['3d']) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column label="近一周库存变化" width="125"><template #default="s"><el-tag v-if="s.row.stock_changes['7d'] != null" :type="deltaType(s.row.stock_changes['7d'])">{{ delta(s.row.stock_changes['7d']) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column label="近一月库存变化" width="125"><template #default="s"><el-tag v-if="s.row.stock_changes['30d'] != null" :type="deltaType(s.row.stock_changes['30d'])">{{ delta(s.row.stock_changes['30d']) }}</el-tag><span v-else>—</span></template></el-table-column>
+            <el-table-column prop="seller_available" label="供应商可用" width="110"><template #default="s">{{ s.row.seller_available ?? '—' }}</template></el-table-column><el-table-column prop="price" label="GIGA专享价 USD" width="130"><template #default="s">{{ money(s.row.price) }}</template></el-table-column><el-table-column prop="discounted_price" label="折扣后价格 USD" width="140"><template #default="s"><el-tag v-if="s.row.discounted_price != null" type="warning" effect="light">折后 {{ money(s.row.discounted_price) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column label="近一周价格变化" width="135"><template #default="s"><el-tag v-if="s.row.price_change_7d != null" :type="s.row.price_change_7d > 0 ? 'danger' : s.row.price_change_7d < 0 ? 'success' : 'info'">{{ percent(s.row.price_change_7d) }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column prop="seller" label="供应商店铺" width="135"/><el-table-column prop="updated" label="产品更新时间" width="180"/></el-table>
           <div class="pager"><span>共 {{ total.toLocaleString() }} 条</span><el-pagination v-model:current-page="page" :page-size="100" :total="total" layout="prev, pager, next" @current-change="loadProducts" /></div>
         </template>
         <div v-else class="empty"><el-icon><TrendCharts /></el-icon><h2>{{ active }}</h2><p>全量多类目数据底座已就绪，可按需扩展此业务模块。</p></div>

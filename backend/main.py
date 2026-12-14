@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, String, Integer, Float, Text, ForeignKey, 
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker, Session
 from pydantic import BaseModel
 from pathlib import Path
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from html.parser import HTMLParser
 import csv, io, json, os, hmac, hashlib, base64, secrets, time
 import requests
@@ -46,10 +46,10 @@ def product_image(detail:dict)->str:
  return str(detail.get('mainImageUrl') or (urls[0] if urls else '') or first_image(detail.get('description','')))
 class Product(Base):
  __tablename__='products'
- id:Mapped[int]=mapped_column(primary_key=True); sku:Mapped[str]=mapped_column(String,unique=True,index=True); name:Mapped[str]=mapped_column(String); stock:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True); status:Mapped[str]=mapped_column(String,default='监控中'); updated:Mapped[str]=mapped_column(String,default=''); category:Mapped[str]=mapped_column(String,default='待分类',index=True); category_path:Mapped[str]=mapped_column(Text,default=''); seller:Mapped[str]=mapped_column(String,default=''); inventory_json:Mapped[str]=mapped_column(Text,default='{}'); buyer_available:Mapped[int|None]=mapped_column(Integer,nullable=True); buyer_estimated:Mapped[int|None]=mapped_column(Integer,nullable=True); seller_available:Mapped[int|None]=mapped_column(Integer,nullable=True); image_url:Mapped[str]=mapped_column(Text,default='')
+ id:Mapped[int]=mapped_column(primary_key=True); sku:Mapped[str]=mapped_column(String,unique=True,index=True); name:Mapped[str]=mapped_column(String); stock:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True); discounted_price:Mapped[float|None]=mapped_column(Float,nullable=True); status:Mapped[str]=mapped_column(String,default='监控中'); updated:Mapped[str]=mapped_column(String,default=''); category:Mapped[str]=mapped_column(String,default='待分类',index=True); category_path:Mapped[str]=mapped_column(Text,default=''); seller:Mapped[str]=mapped_column(String,default=''); inventory_json:Mapped[str]=mapped_column(Text,default='{}'); buyer_available:Mapped[int|None]=mapped_column(Integer,nullable=True); buyer_estimated:Mapped[int|None]=mapped_column(Integer,nullable=True); seller_available:Mapped[int|None]=mapped_column(Integer,nullable=True); image_url:Mapped[str]=mapped_column(Text,default='')
 class InventorySnapshot(Base):
  __tablename__='inventory_snapshots'
- id:Mapped[int]=mapped_column(primary_key=True); product_id:Mapped[int]=mapped_column(ForeignKey('products.id'),index=True); captured_at:Mapped[str]=mapped_column(String,index=True); available:Mapped[int|None]=mapped_column(Integer,nullable=True); estimated:Mapped[int|None]=mapped_column(Integer,nullable=True); seller_available:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True)
+ id:Mapped[int]=mapped_column(primary_key=True); product_id:Mapped[int]=mapped_column(ForeignKey('products.id'),index=True); captured_at:Mapped[str]=mapped_column(String,index=True); available:Mapped[int|None]=mapped_column(Integer,nullable=True); estimated:Mapped[int|None]=mapped_column(Integer,nullable=True); seller_available:Mapped[int|None]=mapped_column(Integer,nullable=True); price:Mapped[float|None]=mapped_column(Float,nullable=True); discounted_price:Mapped[float|None]=mapped_column(Float,nullable=True)
 class Listing(Base):
  __tablename__='listings'
  id:Mapped[int]=mapped_column(primary_key=True); product_id:Mapped[int]=mapped_column(ForeignKey('products.id')); title:Mapped[str]=mapped_column(String,default=''); highlights:Mapped[str]=mapped_column(Text,default='[]'); copy:Mapped[str]=mapped_column(Text,default=''); bullets:Mapped[str]=mapped_column(Text,default='[]'); status:Mapped[str]=mapped_column(String,default='待审核')
@@ -62,6 +62,9 @@ with engine.begin() as conn:
  cols={c['name'] for c in inspect(engine).get_columns('products')}
  for name,typ,default in [('category','VARCHAR','"待分类"'),('category_path','TEXT','""'),('seller','VARCHAR','""'),('inventory_json','TEXT','"{}"'),('buyer_available','INTEGER','NULL'),('buyer_estimated','INTEGER','NULL'),('seller_available','INTEGER','NULL'),('image_url','TEXT','""')]:
   if name not in cols: conn.execute(text(f'ALTER TABLE products ADD COLUMN {name} {typ} DEFAULT {default}' if default=='NULL' else f'ALTER TABLE products ADD COLUMN {name} {typ} NOT NULL DEFAULT {default}'))
+ if 'discounted_price' not in cols: conn.execute(text('ALTER TABLE products ADD COLUMN discounted_price FLOAT'))
+ snap_cols={c['name'] for c in inspect(engine).get_columns('inventory_snapshots')}
+ if 'discounted_price' not in snap_cols: conn.execute(text('ALTER TABLE inventory_snapshots ADD COLUMN discounted_price FLOAT'))
 def db():
  s=SessionLocal()
  try: yield s
@@ -196,13 +199,35 @@ def overview(s:Session=Depends(db)):
  cats=[{'name':n or '待分类','count':c} for n,c in s.execute(select(Product.category,func.count(Product.id)).group_by(Product.category).order_by(func.count(Product.id).desc())).all()]
  return {'products':total,'low_stock':low,'pending_listings':pending,'categories':cats,'environment':GIGA_ENV,'snapshot_time':s.scalar(select(func.max(InventorySnapshot.captured_at)))}
 @app.get('/api/products')
-def products(q:str='',category:str='',page:int=1,size:int=50,s:Session=Depends(db)):
+def products(q:str='',category:str='',stock_status:str='',min_stock:int|None=None,max_stock:int|None=None,page:int=1,size:int=50,s:Session=Depends(db)):
  stmt=select(Product)
  if q: stmt=stmt.where((Product.sku.contains(q))|(Product.name.contains(q)))
  if category: stmt=stmt.where(Product.category==category)
+ if stock_status=='in_stock': stmt=stmt.where(Product.stock>=20)
+ elif stock_status=='low_stock': stmt=stmt.where(Product.stock.between(1,19))
+ elif stock_status=='out_of_stock': stmt=stmt.where(Product.stock==0)
+ if min_stock is not None: stmt=stmt.where(Product.stock>=min_stock)
+ if max_stock is not None: stmt=stmt.where(Product.stock<=max_stock)
  total=s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
  rows=s.scalars(stmt.order_by(Product.name).offset((page-1)*size).limit(min(size,500))).all()
- return {'items':[{'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'buyer_available':p.buyer_available,'buyer_estimated':p.buyer_estimated,'seller_available':p.seller_available,'price':p.price,'status':p.status,'updated':p.updated,'category':p.category,'category_path':p.category_path,'seller':p.seller,'image_url':p.image_url} for p in rows],'total':total,'page':page}
+ now=datetime.now(); periods={'24h':24,'3d':72,'7d':168,'30d':720}
+ def stock_at(product_id:int,hours:int):
+  cutoff=(now-timedelta(hours=hours)).isoformat(timespec='seconds')
+  return s.scalar(select(func.coalesce(InventorySnapshot.seller_available,InventorySnapshot.available)).where(InventorySnapshot.product_id==product_id,InventorySnapshot.captured_at<=cutoff).order_by(InventorySnapshot.captured_at.desc(),InventorySnapshot.id.desc()).limit(1))
+ def price_at(product_id:int,hours:int):
+  cutoff=(now-timedelta(hours=hours)).isoformat(timespec='seconds')
+  return s.scalar(select(func.coalesce(InventorySnapshot.discounted_price,InventorySnapshot.price)).where(InventorySnapshot.product_id==product_id,InventorySnapshot.captured_at<=cutoff).order_by(InventorySnapshot.captured_at.desc(),InventorySnapshot.id.desc()).limit(1))
+ items=[]
+ for p in rows:
+  stock_changes={}
+  current_stock=p.seller_available if p.seller_available is not None else p.buyer_available
+  for key,hours in periods.items():
+   baseline=stock_at(p.id,hours)
+   stock_changes[key]=current_stock-baseline if current_stock is not None and baseline is not None else None
+  price_baseline=price_at(p.id,168); current_effective=p.discounted_price if p.discounted_price is not None else p.price
+  price_change_7d=((current_effective-price_baseline)/price_baseline*100) if current_effective is not None and price_baseline not in (None,0) else None
+  items.append({'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'buyer_available':p.buyer_available,'buyer_estimated':p.buyer_estimated,'seller_available':p.seller_available,'price':p.price,'discounted_price':p.discounted_price,'price_change_7d':price_change_7d,'stock_changes':stock_changes,'status':p.status,'updated':p.updated,'category':p.category,'category_path':p.category_path,'seller':p.seller,'image_url':p.image_url})
+ return {'items':items,'total':total,'page':page}
 @app.post('/api/giga/sync/images')
 def giga_sync_images(s:Session=Depends(db)):
  rows=s.scalars(select(Product).where(Product.image_url=='').order_by(Product.id)).all(); updated=0; errors=[]
@@ -247,9 +272,10 @@ def giga_sync_full(s:Session=Depends(db)):
    p.image_url=product_image(d) or p.image_url
    available=buyer.get('totalBuyerAvailableInventory'); estimated=buyer.get('buyerEstimatedInventory'); seller_available=sellerinv.get('sellerAvailableInventory')
    p.buyer_available=available; p.buyer_estimated=estimated; p.seller_available=seller_available; p.stock=seller_available if seller_available is not None else available
-   p.price=price.get('exclusivePrice') or price.get('promotionPrice') or price.get('discountedPrice') or price.get('price')
+   p.price=price.get('exclusivePrice') or price.get('price') or price.get('promotionPrice') or price.get('discountedPrice')
+   p.discounted_price=price.get('discountedPrice') or price.get('discountPrice') or price.get('promotionPrice')
    p.inventory_json=json.dumps(inv,ensure_ascii=False)
-   s.add(InventorySnapshot(product_id=p.id,captured_at=now,available=available,estimated=estimated,seller_available=seller_available,price=p.price))
+   s.add(InventorySnapshot(product_id=p.id,captured_at=now,available=available,estimated=estimated,seller_available=seller_available,price=p.price,discounted_price=p.discounted_price))
  s.commit()
  return {'environment':GIGA_ENV,'total_favorites':len(skus),'synced':len(skus),'categories':len({p.category for p in bysku.values()}),'stock_updated':sum(p.stock is not None for p in bysku.values()),'prices_updated':sum(p.price is not None for p in bysku.values()),'snapshot_time':now,'errors':errors[:10]}
 
