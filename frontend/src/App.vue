@@ -1,14 +1,83 @@
 <script setup lang="ts">
-import {ref,onMounted,computed} from 'vue'
+import { ref, onMounted, computed } from 'vue'
 import axios from 'axios'
-import {DataBoard,Goods,Refresh,Search,Setting,TrendCharts,Box,Clock,Shop,EditPen,CollectionTag} from '@element-plus/icons-vue'
-const api=axios.create({baseURL:'http://localhost:8000/api'})
-const active=ref('总览'),overview=ref<any>({products:0,low_stock:0,categories:[]}),categories=ref<any[]>([]),products=ref<any[]>([]),q=ref(''),busy=ref(false),result=ref<any>(null),page=ref(1),total=ref(0)
-const menu=computed(()=>[['总览',DataBoard],['全部产品',Goods],...categories.value.map(c=>[c.name,Box]),['AI 选品',TrendCharts],['选品库',CollectionTag],['Listing 审核',EditPen],['供应商',Shop],['采集任务',Refresh],['任务调度',Clock],['设置',Setting]] as any[])
-async function load(){overview.value=(await api.get('/overview')).data;categories.value=overview.value.categories||[];await loadProducts()}
-async function loadProducts(){const cat=active.value==='全部产品'||active.value==='总览'?'':active.value;const r=await api.get('/products',{params:{q:q.value,category:cat,page:page.value,size:100}});products.value=r.data.items;total.value=r.data.total}
-async function sync(){busy.value=true;result.value=null;try{result.value=(await api.post('/giga/sync/full',{},{timeout:1200000})).data;await load()}catch(e:any){result.value=e.response?.data?.detail||e.message}finally{busy.value=false}}
+import { DataBoard, Goods, Refresh, Search, Setting, TrendCharts, Box, Clock, Shop, EditPen, CollectionTag, ArrowDown, ArrowRight } from '@element-plus/icons-vue'
+
+const api = axios.create({ baseURL: 'http://localhost:8000/api' })
+const active = ref('总览'), treeOpen = ref(false)
+const overview = ref<any>({ products: 0, low_stock: 0, categories: [] })
+const categories = ref<any[]>([]), products = ref<any[]>([]), q = ref(''), busy = ref(false)
+const result = ref<any>(null), page = ref(1), total = ref(0)
+const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods], ['AI 选品', TrendCharts], ['选品库', CollectionTag], ['Listing 审核', EditPen], ['供应商', Shop], ['采集任务', Refresh], ['任务调度', Clock], ['设置', Setting]] as any[])
+const isCategory = computed(() => categories.value.some(c => c.name === active.value))
+
+async function load() {
+  overview.value = (await api.get('/overview')).data
+  categories.value = overview.value.categories || []
+  await loadProducts()
+}
+async function loadProducts() {
+  const cat = active.value === '全部产品' || active.value === '总览' ? '' : active.value
+  const r = await api.get('/products', { params: { q: q.value, category: cat, page: page.value, size: 100 } })
+  products.value = r.data.items
+  total.value = r.data.total
+}
+function selectCategory(name: string) { active.value = name; treeOpen.value = true; page.value = 1; q.value = ''; loadProducts() }
+function selectMenu(name: string) {
+  if (name === '全部产品') { treeOpen.value = !treeOpen.value; active.value = '全部产品'; page.value = 1; q.value = ''; loadProducts(); return }
+  active.value = name
+  if (name === '总览') { page.value = 1; loadProducts() }
+}
+async function sync() {
+  busy.value = true; result.value = null
+  try { result.value = (await api.post('/giga/sync/full', {}, { timeout: 1200000 })).data; await load() }
+  catch (e: any) { result.value = e.response?.data?.detail || e.message }
+  finally { busy.value = false }
+}
 onMounted(load)
 </script>
-<template><div class="app"><aside class="side"><div class="brand"><div class="mark">G</div><div><b>GIGA 选品中台</b><small>收藏夹 · 多类目管理</small></div></div><div class="env"><i></i>生产账号 · 全量收藏夹</div><div class="navlabel">数据空间</div><div v-for="[name,icon] in menu" :key="name" class="nav" :class="{on:active===name}" @click="active=name;page=1;active!=='总览'&&active!=='AI 选品'&&active!=='选品库'&&active!=='Listing 审核'&&active!=='供应商'&&active!=='采集任务'&&active!=='任务调度'&&active!=='设置'&&loadProducts()"><el-icon><component :is="icon"/></el-icon><span>{{name}}</span><em v-if="categories.some(c=>c.name===name)">{{categories.find(c=>c.name===name)?.count}}</em></div><div class="sidefoot"><div class="avatar">M</div><div>本地工作区<small>SQLite · Windows</small></div></div></aside><main class="main"><header><div class="crumb">GIGA 商品数据 <span>/</span> <b>{{active}}</b></div><div class="header-right"><span class="status"><i></i>生产 API · {{overview.products.toLocaleString()}} SKU</span><el-button type="primary" :icon="Refresh" :loading="busy" @click="sync">{{busy?'正在同步全量数据':'同步全量库存'}}</el-button></div></header><section class="content"><div class="headline"><div><h1>{{active==='总览'?'全类目经营总览':active}}</h1><p>{{active==='总览'?'收藏夹商品按类目自动分区，统一观察商品数、库存与价格。':'浏览该类目下的 GIGA 收藏夹商品与完整库存口径。'}}</p></div><el-tag type="success" effect="light" round>生产环境</el-tag></div><div v-if="result" class="result"><b>全量同步结果</b><pre>{{JSON.stringify(result,null,2)}}</pre></div><template v-if="active==='总览'"><div class="metrics"><div class="metric"><span>收藏夹 SKU</span><strong>{{overview.products?.toLocaleString()}}</strong><small>有效产品编码</small></div><div class="metric"><span>类目分区</span><strong>{{categories.length}}</strong><small>按末级类目自动归档</small></div><div class="metric"><span>低库存 SKU</span><strong>{{overview.low_stock?.toLocaleString()}}</strong><small>供应商可用量低于 20 件</small></div><div class="metric"><span>库存快照</span><strong class="date">{{overview.snapshot_time||'—'}}</strong><small>生产 API 最近同步时间</small></div></div><div class="sectionhead"><div><h2>类目分区</h2><p>点选类目进入独立商品区，产品分类源自 GIGA 详情。</p></div><span>{{categories.length}} 个类目</span></div><div class="category-grid"><div v-for="c in categories" :key="c.name" class="category-card" @click="active=c.name;page=1;loadProducts()"><div class="cat-icon"><el-icon><Box/></el-icon></div><div class="catname"><b>{{c.name}}</b><small>类目商品</small></div><strong>{{c.count.toLocaleString()}}</strong><span class="arrow">›</span></div></div><div class="sectionhead recent"><div><h2>最近查看商品</h2><p>Buyer 与供应商库存分开显示</p></div><el-button text @click="active='全部产品';loadProducts()">查看全量商品 →</el-button></div><el-table :data="products.slice(0,8)" stripe><el-table-column prop="sku" label="SKU" width="155"/><el-table-column prop="name" label="产品名称" show-overflow-tooltip/><el-table-column prop="category" label="末级类目" width="160"/><el-table-column prop="buyer_available" label="Buyer 可用" width="110"><template #default="s">{{s.row.buyer_available??'—'}}</template></el-table-column><el-table-column prop="seller_available" label="供应商可用" width="120"><template #default="s">{{s.row.seller_available??'—'}}</template></el-table-column><el-table-column prop="price" label="供货价 USD" width="125"><template #default="s">{{s.row.price==null?'—':'$'+Number(s.row.price).toFixed(2)}}</template></el-table-column></el-table></template><template v-else-if="categories.some(c=>c.name===active)||active==='全部产品'"><div class="toolbar"><div><h2>{{active==='全部产品'?'全量收藏夹商品':active}}</h2><p>{{total.toLocaleString()}} 个 SKU · 每页 100 条</p></div><el-input v-model="q" placeholder="搜索 SKU / 产品名称" :prefix-icon="Search" clearable @input="page=1;loadProducts()" style="width:300px"/></div><el-table :data="products" stripe height="calc(100vh - 285px)"><el-table-column prop="sku" label="SKU" width="155"/><el-table-column prop="name" label="产品名称" min-width="300" show-overflow-tooltip/><el-table-column prop="category_path" label="完整类目路径" width="220" show-overflow-tooltip/><el-table-column prop="buyer_available" label="Buyer 可用" width="105"><template #default="s">{{s.row.buyer_available??'—'}}</template></el-table-column><el-table-column prop="buyer_estimated" label="Buyer 预估" width="105"><template #default="s">{{s.row.buyer_estimated??'—'}}</template></el-table-column><el-table-column prop="seller_available" label="供应商可用" width="115"><template #default="s"><el-tag v-if="s.row.seller_available!=null" :type="s.row.seller_available<20?'danger':'success'">{{s.row.seller_available}}</el-tag><span v-else>—</span></template></el-table-column><el-table-column prop="price" label="供货价 USD" width="125"><template #default="s">{{s.row.price==null?'—':'$'+Number(s.row.price).toFixed(2)}}</template></el-table-column><el-table-column prop="seller" label="供应商店铺" width="135"/><el-table-column prop="updated" label="产品更新时间" width="180"/></el-table><div class="pager"><span>共 {{total.toLocaleString()}} 条</span><el-pagination v-model:current-page="page" :page-size="100" :total="total" layout="prev, pager, next" @current-change="loadProducts"/></div></template><div v-else class="empty"><el-icon><TrendCharts/></el-icon><h2>{{active}}</h2><p>全量多类目数据底座已就绪，可按需扩展此业务模块。</p></div></section></main></div></template>
 
+<template>
+  <div class="app">
+    <aside class="side">
+      <div class="brand"><div class="mark">G</div><div><b>GIGA 选品中台</b><small>收藏夹 · 多类目管理</small></div></div>
+      <div class="env"><i></i>生产账号 · 全量收藏夹</div>
+      <div class="navlabel">数据空间</div>
+      <template v-for="[name, icon] in menu" :key="name">
+        <div class="nav" :class="{ on: active === name || (name === '全部产品' && isCategory) }" @click="selectMenu(name)">
+          <el-icon><component :is="icon" /></el-icon><span>{{ name }}</span>
+          <el-icon v-if="name === '全部产品'" class="tree-toggle"><component :is="treeOpen ? ArrowDown : ArrowRight" /></el-icon>
+        </div>
+        <div v-if="name === '全部产品' && treeOpen" class="category-tree">
+          <div v-for="c in categories" :key="c.name" class="tree-item" :class="{ on: active === c.name }" @click="selectCategory(c.name)">
+            <span>{{ c.name }}</span><em>{{ c.count.toLocaleString() }}</em>
+          </div>
+        </div>
+      </template>
+      <div class="sidefoot"><div class="avatar">M</div><div>本地工作区<small>SQLite · Windows</small></div></div>
+    </aside>
+
+    <main class="main">
+      <header><div class="crumb">GIGA 商品数据 <span>/</span> <b>{{ active }}</b></div><div class="header-right"><span class="status"><i></i>生产 API · {{ overview.products.toLocaleString() }} SKU</span><el-button type="primary" :icon="Refresh" :loading="busy" @click="sync">{{ busy ? '正在同步全量数据' : '同步全量库存' }}</el-button></div></header>
+      <section class="content">
+        <div class="headline"><div><h1>{{ active === '总览' ? '全类目经营总览' : active }}</h1><p>{{ active === '总览' ? '收藏夹商品按类目自动分区，统一观察商品数、库存与价格。' : active === '全部产品' ? '浏览全部 GIGA 收藏夹商品与完整库存口径。' : '浏览该类目下的 GIGA 收藏夹商品与完整库存口径。' }}</p></div><el-tag type="success" effect="light" round>生产环境</el-tag></div>
+        <div v-if="result" class="result"><b>全量同步结果</b><pre>{{ JSON.stringify(result, null, 2) }}</pre></div>
+
+        <template v-if="active === '总览'">
+          <div class="metrics"><div class="metric"><span>收藏夹 SKU</span><strong>{{ overview.products?.toLocaleString() }}</strong><small>有效产品编码</small></div><div class="metric"><span>类目分区</span><strong>{{ categories.length }}</strong><small>按末级类目自动归档</small></div><div class="metric"><span>低库存 SKU</span><strong>{{ overview.low_stock?.toLocaleString() }}</strong><small>供应商可用量低于 20 件</small></div><div class="metric"><span>库存快照</span><strong class="date">{{ overview.snapshot_time || '—' }}</strong><small>生产 API 最近同步时间</small></div></div>
+          <div class="sectionhead"><div><h2>类目分区</h2><p>点选类目进入独立商品区，产品分类源自 GIGA 详情。</p></div><span>{{ categories.length }} 个类目</span></div>
+          <div class="category-grid"><div v-for="c in categories" :key="c.name" class="category-card" @click="selectCategory(c.name)"><div class="cat-icon"><el-icon><Box /></el-icon></div><div class="catname"><b>{{ c.name }}</b><small>类目商品</small></div><strong>{{ c.count.toLocaleString() }}</strong><span class="arrow">›</span></div></div>
+          <div class="sectionhead recent"><div><h2>最近商品</h2><p>Buyer 与供应商库存分开显示</p></div><el-button text @click="selectMenu('全部产品')">查看全量商品 →</el-button></div>
+          <el-table :data="products.slice(0, 8)" stripe><el-table-column label="首页图" width="86"><template #default="s"><el-image v-if="s.row.image_url" class="product-thumb" :src="s.row.image_url" fit="contain" :preview-src-list="[s.row.image_url]" preview-teleported/><div v-else class="thumb-empty">无图片</div></template></el-table-column><el-table-column prop="sku" label="SKU" width="155"/><el-table-column prop="name" label="产品名称" show-overflow-tooltip/><el-table-column prop="category" label="末级类目" width="160"/><el-table-column prop="buyer_available" label="Buyer 可用" width="110"><template #default="s">{{ s.row.buyer_available ?? '—' }}</template></el-table-column><el-table-column prop="seller_available" label="供应商可用" width="120"><template #default="s">{{ s.row.seller_available ?? '—' }}</template></el-table-column><el-table-column prop="price" label="供货价 USD" width="125"><template #default="s">{{ s.row.price == null ? '—' : '$' + Number(s.row.price).toFixed(2) }}</template></el-table-column></el-table>
+        </template>
+
+        <template v-else-if="isCategory || active === '全部产品'">
+          <div class="toolbar"><div><h2>{{ active === '全部产品' ? '全量收藏夹商品' : active }}</h2><p>{{ total.toLocaleString() }} 个 SKU · 每页 100 条</p></div><el-input v-model="q" placeholder="搜索 SKU / 产品名称" :prefix-icon="Search" clearable @input="page = 1; loadProducts()" style="width: 300px" /></div>
+          <el-table :data="products" stripe height="calc(100vh - 285px)"><el-table-column label="首页图" width="86"><template #default="s"><el-image v-if="s.row.image_url" class="product-thumb" :src="s.row.image_url" fit="contain" :preview-src-list="[s.row.image_url]" preview-teleported/><div v-else class="thumb-empty">无图片</div></template></el-table-column><el-table-column prop="sku" label="SKU" width="155"/><el-table-column prop="name" label="产品名称" min-width="260" show-overflow-tooltip/><el-table-column prop="category_path" label="完整类目路径" width="220" show-overflow-tooltip/><el-table-column prop="buyer_available" label="Buyer 可用" width="105"><template #default="s">{{ s.row.buyer_available ?? '—' }}</template></el-table-column><el-table-column prop="buyer_estimated" label="Buyer 预估" width="105"><template #default="s">{{ s.row.buyer_estimated ?? '—' }}</template></el-table-column><el-table-column prop="seller_available" label="供应商可用" width="115"><template #default="s"><el-tag v-if="s.row.seller_available != null" :type="s.row.seller_available < 20 ? 'danger' : 'success'">{{ s.row.seller_available }}</el-tag><span v-else>—</span></template></el-table-column><el-table-column prop="price" label="供货价 USD" width="125"><template #default="s">{{ s.row.price == null ? '—' : '$' + Number(s.row.price).toFixed(2) }}</template></el-table-column><el-table-column prop="seller" label="供应商店铺" width="135"/><el-table-column prop="updated" label="产品更新时间" width="180"/></el-table>
+          <div class="pager"><span>共 {{ total.toLocaleString() }} 条</span><el-pagination v-model:current-page="page" :page-size="100" :total="total" layout="prev, pager, next" @current-change="loadProducts" /></div>
+        </template>
+        <div v-else class="empty"><el-icon><TrendCharts /></el-icon><h2>{{ active }}</h2><p>全量多类目数据底座已就绪，可按需扩展此业务模块。</p></div>
+      </section>
+    </main>
+  </div>
+</template>
