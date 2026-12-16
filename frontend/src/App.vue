@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import LowesPanel from './components/LowesPanel.vue'
 import { ref, onMounted, onUnmounted, computed, reactive } from 'vue'
 import { api } from './api'
 import { ElMessageBox } from 'element-plus'
@@ -99,7 +100,21 @@ async function capturePage(detailsOnly = false) {
   finally { captureBusy.value = false }
 }
 const filters = reactive({ category: '', stockStatus: '', minStock: undefined as number | undefined, maxStock: undefined as number | undefined })
-const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods], ['AI 选品', TrendCharts], ['选品库', CollectionTag], ['Listing 审核', EditPen], ['供应商', Shop], ['采集任务', Refresh], ['设置', Setting]] as any[])
+const market = ref(localStorage.getItem('giga.market') === 'lowes' ? 'lowes' : 'hd')
+const lowView = ref('采集任务')
+function switchMarket(value:string) {
+  const selection = active.value==='AI 选品' || (active.value==='Lowe’s' && lowView.value==='规则选品')
+  market.value=value
+  localStorage.setItem('giga.market',value)
+  if(value==='lowes'){
+    lowView.value=selection?'规则选品':'采集任务'
+    active.value='Lowe’s'
+  } else selectMenu(selection?'AI 选品':'采集任务')
+}
+const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods],
+  ...(market.value==='hd' ? [['采集任务', Refresh],['AI 选品', TrendCharts],['选品库', CollectionTag]]
+    : [['采集任务', Refresh],['规则选品', TrendCharts],['选品库', CollectionTag]]),
+  ['Listing 审核', EditPen], ['供应商', Shop], ['设置', Setting]] as any[])
 const isCategory = computed(() => categories.value.some(c => c.name === active.value))
 
 async function load() {
@@ -161,12 +176,24 @@ onUnmounted(() => clearInterval(captureTimer))
       <div class="env"><i></i>生产账号 · 全量收藏夹</div>
       <div class="navlabel">数据空间</div>
       <template v-for="[name, icon] in menu" :key="name">
-        <div class="nav" :class="{ on: active === name || (name === '全部产品' && isCategory) }" @click="name === '采集任务' && active === name ? collectionOpen = !collectionOpen : selectMenu(name)" >
+        <template v-if="name==='采集任务'">
+          <div class="navlabel">竞品平台</div>
+          <div class="markets">
+            <button :aria-pressed="market==='hd'" @click="switchMarket('hd')">Home Depot</button>
+            <button :aria-pressed="market==='lowes'" @click="switchMarket('lowes')">Lowe’s</button>
+          </div>
+        </template>
+        <div v-if="name==='Listing 审核'" class="navlabel">运营管理</div>
+        <div v-if="market==='lowes' && ['采集任务','规则选品','选品库'].includes(name)" class="nav"
+             :class="{on:active==='Lowe’s' && lowView===name}" @click="active='Lowe’s';lowView=name">
+          <el-icon><component :is="icon"/></el-icon><span>{{name}}</span>
+        </div>
+        <div v-else class="nav" :class="{ on: active === name || (name === '全部产品' && isCategory) }" @click="name === '采集任务' && active === name ? collectionOpen = !collectionOpen : selectMenu(name)" >
           <el-icon><component :is="icon" /></el-icon><span>{{ name }}</span>
           <el-icon v-if="name === '全部产品'" class="tree-toggle"><component :is="treeOpen ? ArrowDown : ArrowRight" /></el-icon>
           <el-icon v-if="name === '采集任务'" class="tree-toggle"><component :is="collectionOpen ? ArrowDown : ArrowRight" /></el-icon>
         </div>
-        <div v-if="name === '采集任务' && collectionOpen" class="category-tree capture-tree">
+        <div v-if="market==='hd' && name === '采集任务' && collectionOpen" class="category-tree capture-tree">
           <button v-for="label in sections" :key="label" class="tree-item" :class="{ on: active === name && section === label }" @click="openSection(label)">{{label}}<i v-if="label==='执行记录' && running"></i></button>
         </div>
         <div v-if="name === '全部产品' && treeOpen" class="category-tree">
@@ -181,6 +208,8 @@ onUnmounted(() => clearInterval(captureTimer))
     <main class="main">
       <header><div class="crumb">GIGA 商品数据 <span>/</span> <b>{{ active === '采集任务' ? '采集任务 / ' + section : active }}</b></div><div class="header-right"><span class="status"><i></i>生产 API · {{ overview.products.toLocaleString() }} SKU</span><el-button type="primary" :icon="Refresh" :loading="busy" @click="sync">{{ busy ? '正在同步全量数据' : '同步全量库存' }}</el-button></div></header>
       <section class="content">
+        <LowesPanel v-if="active==='Lowe’s'" :view="lowView"/>
+        <template v-else>
         <div class="headline"><div><h1>{{ active === '总览' ? '全类目经营总览' : active === '采集任务' ? section : active }}</h1><p>{{ active === '总览' ? '收藏夹商品按类目自动分区，统一观察商品数、库存与价格。' : active === 'AI 选品' ? '优先看评论和评分上涨、价格稳定、库内相似款少的竞品。' : active === '采集任务' ? ({'重点监测':'固定跟踪高潜力竞品，用多日详情数据评估是否值得选品。','每日监控':'查看商品价格、评论和评分的每日变化。','分区管理':'细分超出 29 页的搜索结果，扩大商品覆盖。','采集计划':'立即发现商品，或安排每天自动执行。','执行记录':'查看各类目任务进度，选择记录查看商品。'} as Record<string,string>)[section] : active === '全部产品' ? '浏览全部 GIGA 收藏夹商品与完整库存口径。' : '浏览该类目下的 GIGA 收藏夹商品与完整库存口径。' }}</p></div><div v-if="active==='采集任务' && section!=='执行记录'" class="scope"><b>Home Depot</b><el-select v-model="scope" filterable style="width:245px" @change="captureError=''"><el-option v-for="c in categories" :key="c.name" :value="c.name" :label="c.name"/></el-select></div><el-tag v-else type="success"  effect="light" round>生产环境</el-tag></div>
         <div v-if="result" class="result"><b>全量同步结果</b><pre>{{ JSON.stringify(result, null, 2) }}</pre></div>
 
@@ -278,7 +307,14 @@ onUnmounted(() => clearInterval(captureTimer))
           </template>
         </template>
         <div v-else class="empty"><el-icon><TrendCharts /></el-icon><h2>{{ active }}</h2><p>全量多类目数据底座已就绪，可按需扩展此业务模块。</p></div>
+        </template>
       </section>
     </main>
   </div>
 </template>
+<style scoped>
+.markets{display:flex;padding:4px;background:#091526;border-radius:10px;margin:0 4px 10px}
+.markets button{flex:1;padding:9px 2px;border:0;border-radius:7px;background:none;color:#b8c7da;cursor:pointer;font-weight:600}
+.markets button[aria-pressed=true]{background:#215dae;color:white}
+.markets button:first-child[aria-pressed=true]{background:#a8470b}
+</style>
