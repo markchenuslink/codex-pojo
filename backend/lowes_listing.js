@@ -1,7 +1,8 @@
 (() => {
-  if (location.origin !== 'https://www.lowes.com' || !location.pathname.startsWith('/pl/'))
+  if (location.origin !== 'https://www.lowes.com' || !location.pathname.endsWith('/4294684461'))
     return {error:'未进入 Lowe’s 买家类目页，请检查紫鸟页面'}
-  if (/access denied|verify you are human|press & hold/i.test(document.body.innerText.slice(0,600)))
+  if ([401,403,429].includes(performance.getEntriesByType('navigation')[0]?.responseStatus) ||
+      /access denied|verify you are human|press & hold|captcha/i.test(document.body.innerText.slice(0,600)))
     return {error:'买家页访问受限，请在紫鸟查看'}
   const cards = [...document.querySelectorAll('[data-testid="splp-prd-brd-nm"]')]
   const rows = []

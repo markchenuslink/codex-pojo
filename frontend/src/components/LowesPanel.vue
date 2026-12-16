@@ -7,6 +7,13 @@ const props = defineProps<{view:string}>()
 const api = axios.create({baseURL:'http://127.0.0.1:8002',timeout:10000})
 const status = ref<any>({jobs:[],plan:{},count:0,picks:0})
 const items = ref<any[]>([])
+const focus = ref<any>({items:[]}), rules = ref<any>(null)
+const batchSize = ref(100)
+const tracked = computed(()=>focus.value.items.filter((item:any)=>!item.admitted))
+const measured = computed(()=>tracked.value.filter((item:any)=>item.samples[0]?.day===new Date().toLocaleDateString('sv-SE')).length)
+const mode = ref('new')
+const onlyNew = computed(()=>mode.value==='new')
+watch(mode,value=>daily.value=value==='daily')
 const job = ref(0), quantity = ref(24), daily = ref(false), at = ref('09:00')
 const busy = ref(false), error = ref(''), online = ref(false)
 const query = ref(''), stars = ref(4), reviews = ref(20), ceiling = ref<number>()
@@ -28,10 +35,19 @@ async function refresh(force=false){
     if(current!==version) return
     if(!online.value || quantity.value==null) {
       quantity.value=data.plan.quantity
-      daily.value=!!data.plan.daily
+      mode.value=data.plan.at?(data.plan.only_new?'new':data.plan.daily?'daily':'run'):'new'
       at.value=data.plan.at || '09:00'
     }
     status.value=data
+    if(props.view==='重点监测'){
+      const response=await api.get('/watch')
+      if(current!==version)return
+      focus.value=response.data
+      if(!rules.value) rules.value={...response.data.rules}
+      online.value=true
+      error.value=''
+      return
+    }
     const next=JSON.stringify([data.jobs[0],data.picks,job.value])
     if(force || signature!==next){
       const list=await api.get('/items',{params:{job:job.value}})
@@ -51,11 +67,13 @@ async function refresh(force=false){
 async function act(path:string,body:any={},method='post'){
   busy.value=true
   try{
-    await api.request({method,url:path,data:body})
+    const response=await api.request({method,url:path,data:body})
+    if(path.startsWith('/watch/fill')) ElMessage.success('已加入 '+response.data.added+' 件重点商品')
+    if(path==='/watch/rules') ElMessage.success('已保存监测计划与入库条件')
     if(path==='/jobs') job.value=0
     await refresh(true)
     if(path==='/plan') ElMessage.success(body.at?'已保存每日计划':'已停用每日计划')
-  }catch(e:any){ ElMessage.error(e.response?.data?.detail || '请求失败，请检查 Lowe’s 服务') }
+  }catch(e:any){ const d=e.response?.data?.detail; ElMessage.error(typeof d==='string'?d:d?'请检查时间与各项数值是否完整':'请求失败，请检查 Lowe’s 服务') }
   finally{busy.value=false}
 }
 watch(()=>props.view,()=>{job.value=0;query.value='';page.value=1;refresh(true)})
@@ -72,36 +90,85 @@ onUnmounted(()=>window.clearInterval(timer))
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/>
     <div class="summary">
-      <div>已采商品<strong>{{status.count}}</strong></div>
-      <div>已入选品库<strong>{{status.picks}}</strong></div>
-      <div>每日计划<strong>{{status.plan.at || '未启用'}}</strong></div>
-      <div>最近采集<strong>{{status.jobs[0]?.state || '暂无记录'}}</strong></div>
+      <template v-if="view==='重点监测'">
+        <div>今日有效 / 待跟踪<strong>{{measured}} / {{tracked.length}}</strong></div>
+        <div>五日达标入库<strong>{{focus.items.length-tracked.length}}</strong></div>
+        <div>每日监测<strong>{{focus.rules?.enabled?focus.rules.at:'未启用'}}</strong></div>
+        <div>当前状态<strong>{{focus.running?'监测中':focus.queued?'排队中':'空闲'}}</strong></div>
+      </template>
+      <template v-else>
+        <div>已采商品<strong>{{status.count}}</strong></div>
+        <div>已入选品库<strong>{{status.picks}}</strong></div>
+        <div>每日计划<strong>{{status.plan.at || '未启用'}}</strong></div>
+        <div>最近采集<strong>{{status.jobs[0]?.state || '暂无记录'}}</strong></div>
+      </template>
     </div>
     <section v-if="view==='采集任务'" class="box">
       <div class="tools">
-        <el-radio-group v-model="daily"><el-radio-button :value="false">本次采集</el-radio-button><el-radio-button :value="true">今日累计</el-radio-button></el-radio-group>
+        <el-radio-group v-model="mode"><el-radio-button value="new">只采新品</el-radio-button><el-radio-button value="run">本次采集</el-radio-button><el-radio-button value="daily">今日累计</el-radio-button></el-radio-group>
         <el-input-number v-model="quantity" :min="1" :max="100000" :precision="0" style="width:145px"/>件不同商品
-        <el-button type="primary" :disabled="!online || !!running || busy || !quantity" @click="act('/jobs',{quantity,daily})">立即采集</el-button>
+        <el-button type="primary" :disabled="!online || !!running || busy || !quantity || status.watch?.running" @click="act('/jobs',{quantity,daily,only_new:onlyNew})">立即采集</el-button>
         <el-button v-if="running" :disabled="busy || running.state==='暂停中'" @click="act('/jobs/'+running.id+'/pause')">暂停采集</el-button>
       </div>
-      <p>今日已采 {{status.today || 0}} 件。{{daily?'只补足今日目标，已采商品不重复计入。':'按本次任务去重，可重新采集历史商品。'}} 保存计划时使用上方数量和模式。</p>
+      <p>今日已采 {{status.today || 0}} 件。{{onlyNew?'跳过 Lowe’s 全部历史商品 ID，只按首次发现的商品计数。':daily?'只补足今日目标，已采商品不重复计入。':'按本次任务去重，可重新采集历史商品。'}} 加载异常时自动刷新，访问受限时保留断点。</p>
+      <p v-if="status.watch?.running">店铺正在执行重点监测，结束后可采集新品。</p>
       <div class="tools">
         <b>每日执行</b><input v-model="at" type="time"/>
-        <el-button :disabled="!online || busy || !at || !quantity" @click="act('/plan',{at,quantity,daily},'put')">保存计划</el-button>
-        <el-button v-if="status.plan.at" :disabled="busy" @click="act('/plan',{at:'',quantity:status.plan.quantity,daily:!!status.plan.daily},'put')">停用</el-button>
-        <span v-if="status.plan.at">已保存 {{status.plan.daily?'每日累计':'每次'}} {{status.plan.quantity}} 件</span>
+        <el-button :disabled="!online || busy || !at || !quantity" @click="act('/plan',{at,quantity,daily,only_new:onlyNew},'put')">保存计划</el-button>
+        <el-button v-if="status.plan.at" :disabled="busy" @click="act('/plan',{at:'',quantity:status.plan.quantity,daily:!!status.plan.daily,only_new:!!status.plan.only_new},'put')">停用</el-button>
+        <span v-if="status.plan.at">已保存 {{status.plan.only_new?'只采新品':status.plan.daily?'每日累计':'每次'}} {{status.plan.quantity}} 件</span>
         <small>本机时间 · 每天一次 · 当天已过设定时间将立即补跑</small>
       </div>
       <el-table :data="status.jobs" max-height="260" empty-text="暂无采集记录">
         <el-table-column label="开始时间" min-width="165"><template #default="{row}">{{row.started.replace('T',' ')}}</template></el-table-column>
         <el-table-column prop="state" label="状态" width="90"/>
-        <el-table-column label="目标进度" width="170"><template #default="{row}">{{row.quantity ? (row.daily?'今日 ':'本次 ')+(row.baseline+row.count)+' / '+row.quantity : row.done+' / '+row.pages+' 页'}}</template></el-table-column>
+        <el-table-column label="目标进度" width="170"><template #default="{row}">{{row.quantity ? (row.only_new?'新品 ':row.daily?'今日 ':'本次 ')+(row.baseline+row.count)+' / '+row.quantity : row.done+' / '+row.pages+' 页'}}</template></el-table-column>
         <el-table-column prop="count" label="本次采集" width="92"/>
         <el-table-column prop="message" label="说明" min-width="140"/>
-        <el-table-column width="100"><template #default="{row}"><el-button link type="primary" @click="job=row.id;page=1;refresh(true)">查看本次</el-button></template></el-table-column>
+        <el-table-column width="150" fixed="right"><template #default="{row}"><el-button link type="primary" @click="job=row.id;page=1;refresh(true)">查看本次</el-button>
+          <el-button v-if="row.quantity && ['已暂停','中断','不完整'].includes(row.state)" link type="primary" :disabled="busy||!!running||!!status.watch?.running" @click="act('/jobs/'+row.id+'/resume')">续采</el-button>
+        </template></el-table-column>
       </el-table>
     </section>
-    <section class="box">
+    <section v-if="view==='重点监测'" class="box">
+      <template v-if="rules">
+        <div class="tools"><b>连续 5 天 · 达标自动加入 Lowe’s 选品库</b>
+          <el-switch v-model="rules.enabled" active-text="每日监测"/><input type="time" v-model="rules.at"/>
+          <el-button :disabled="busy" @click="act('/watch/rules',rules,'put')">保存设置</el-button>
+        </div>
+        <div class="tools">
+          最低评分 <el-input-number v-model="rules.rating" :step="0.1" :min="0" :max="5"/>
+          最少评论 <el-input-number v-model="rules.reviews" :min="0" :precision="0"/>
+          评论净增 ≥ <el-input-number v-model="rules.growth" :min="0" :precision="0"/>
+          评分增幅 ≥ <el-input-number v-model="rules.gain" :step="0.1" :min="0" :max="5"/>
+          价格波动 ≤ <el-input-number v-model="rules.swing" :min="0" :max="500"/>%
+        </div>
+        <p>按本机自然日取一次详情，缺测会中断连续天数。第 5 天起滚动评估，评论数不能回落。价格波动按最高价与最低价的差除以首日价格计算。入库后停止监测。</p>
+        <div class="tools">
+          <b>监测列表 {{focus.items.length}} 件</b>
+          <el-input-number v-model="batchSize" :min="1" :max="500" :precision="0"/>
+          <el-button :disabled="busy||!batchSize" @click="act('/watch/fill?limit='+batchSize)">批量加入</el-button>
+          <el-button type="primary" :disabled="busy||!!focus.running||!!focus.queued||!focus.items.length" @click="act('/watch/run')">立即补测</el-button>
+          <el-button v-if="focus.running||focus.queued" @click="act('/watch/stop')">停止本次</el-button>
+          <small>{{focus.queued?'等待店铺空闲':focus.message}}</small>
+        </div>
+        <p>优先选择达到评分和评论门槛的商品。数量不足时先补评论数达标的商品，再按评分、评论数排序补足。自动入库条件保持不变。</p>
+        <el-table :data="focus.items" row-key="id" empty-text="可从规则选品加入商品，也可使用上方按钮批量加入">
+          <el-table-column type="expand"><template #default="{row}">
+            <p v-for="s in row.samples" :key="s.day">{{s.day}}　价格 $ {{s.price}}　评分 {{s.rating}}　评论 {{s.reviews}}</p>
+            <p v-if="!row.samples.length">暂无有效详情记录</p>
+          </template></el-table-column>
+          <el-table-column label="商品" min-width="210"><template #default="{row}"><a :href="row.url" target="_blank" rel="noopener">{{row.title}}</a></template></el-table-column>
+          <el-table-column label="有效日" width="80"><template #default="{row}">{{row.metrics.days}} / 5</template></el-table-column>
+          <el-table-column label="评论净增" width="90"><template #default="{row}">{{row.metrics.delta??'—'}}</template></el-table-column>
+          <el-table-column label="评分变化" width="90"><template #default="{row}">{{row.metrics.gain??'—'}}</template></el-table-column>
+          <el-table-column label="价格波动" width="90"><template #default="{row}">{{row.metrics.swing==null?'—':row.metrics.swing+'%'}}</template></el-table-column>
+          <el-table-column label="入库判断" min-width="160"><template #default="{row}">{{row.admitted?'已于 '+row.admitted+' 入库':row.metrics.reason}}</template></el-table-column>
+          <el-table-column width="85"><template #default="{row}"><el-button link @click="act('/watch/member/'+row.id+'?selected=false',{},'put')">移出监测</el-button></template></el-table-column>
+        </el-table>
+      </template>
+    </section>
+    <section v-else class="box">
       <div class="tools">
         <b>{{job?'任务 #'+job:choosing?'候选商品':view==='选品库'?'已选商品':'全部商品'}} · {{visible.length}}</b>
         <el-button v-if="job" link @click="job=0;refresh(true)">返回全部</el-button>
@@ -125,6 +192,9 @@ onUnmounted(()=>window.clearInterval(timer))
         <el-table-column label="评分" width="80"><template #default="{row}">{{row.rating??'—'}}</template></el-table-column>
         <el-table-column label="评论" width="85"><template #default="{row}">{{row.reviews??'—'}}</template></el-table-column>
         <el-table-column label="评论变化" width="90"><template #default="{row}">{{row.delta.reviews??'—'}}</template></el-table-column>
+        <el-table-column label="重点监测" width="95" fixed="right"><template #default="{row}">
+          <el-button link type="primary" :disabled="busy||!online||status.watching?.includes(row.id)" @click="act('/watch/member/'+row.id+'?selected=true',{},'put')">{{status.watching?.includes(row.id)?'已加入':'加入监测'}}</el-button>
+        </template></el-table-column>
         <el-table-column label="选品库" width="90" fixed="right"><template #default="{row}">
           <el-button :disabled="busy || !online" link :type="row.picked?'info':'primary'" @click="act('/picks/'+row.id+'?selected='+!row.picked,{},'put')">{{row.picked?'移出':'加入'}}</el-button>
         </template></el-table-column>

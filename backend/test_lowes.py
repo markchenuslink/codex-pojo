@@ -103,3 +103,50 @@ class LowesTest(unittest.TestCase):
         self.assertFalse(l.paused(b))
         l.init()
         self.assertTrue(l.paused(b))
+
+    def test_new_quota_refresh_resume(self):
+        old=self.job()
+        l.save(old,1,[dict(id='1')])
+        job=self.job()
+        l.save(job,2,[dict(id='2')])
+        with l.database() as db:
+            db.execute("UPDATE jobs SET only_new=1,quantity=3 WHERE id=?",(job,))
+        result=dict(offset=24,rows=[dict(id=i) for i in ('1','2','3','3','4','5')])
+        with patch.object(l,'cli',side_effect=[dict(cli_session_id='abc'),None,
+               dict(targetId='tab'),TimeoutError(),None,dict(result=result),None]) as calls, patch.object(l.time,'sleep'):
+            l.guard.acquire()
+            l.collect(job,3)
+        self.assertIn(l.CATEGORY+'?offset=24',calls.call_args_list[4].args)
+        self.assertEqual({r['id'] for r in l.items(job)},{'2','3','4'})
+        self.assertEqual(l.status()['jobs'][0]['state'],'完成')
+
+    def test_five_days_distinct_and_idempotent(self):
+        from datetime import date,timedelta
+        job=self.job()
+        l.save(job,1,[dict(id='123')])
+        with l.database() as db:
+            l.watch.add(db,'123')
+            for i in range(5):
+                day=date.today()+timedelta(days=i)
+                data=dict(id='123',rating=4.2+i/10,reviews=20+i,price=100+i)
+                l.watch.record(db,'123',data,day)
+                l.watch.record(db,'123',data,day)
+                self.assertEqual(db.execute('SELECT count(*) FROM picks').fetchone()[0],int(i==4))
+            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0],5)
+        self.assertEqual(l.status()['count'],1)
+        self.assertEqual(len(l.items(job)),1)
+
+    def test_watch_rejects_gaps_drops_and_price_spikes(self):
+        from datetime import date,timedelta
+        today=date.today()
+        days=[str(today-timedelta(days=i)) for i in range(5)]
+        samples={d:dict(price=200,reviews=40-i,rating=4.8-i/10) for i,d in enumerate(days)}
+        def approved():
+            return l.watch.assess(samples,l.watch.Rules(),today)['approved']
+        self.assertTrue(approved())
+        samples[days[2]]['price']=255
+        self.assertFalse(approved())
+        samples[days[2]].update(price=200,reviews=50)
+        self.assertFalse(approved())
+        del samples[days[2]]
+        self.assertFalse(approved())
