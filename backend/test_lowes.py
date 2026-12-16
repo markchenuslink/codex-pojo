@@ -123,7 +123,11 @@ class LowesTest(unittest.TestCase):
     def test_five_days_distinct_and_idempotent(self):
         from datetime import date,timedelta
         job=self.job()
-        l.save(job,1,[dict(id='123')])
+        item=dict(id='123',title='36-in White Single Sink Bathroom Vanity with Quartz Top',price=104)
+        peers=[dict(id=str(i),title='36-in Gray Single Sink Bathroom Vanity with Ceramic Top',price=110) for i in range(8)]
+        l.save(job,1,[item,*peers])
+        supply={'G1':dict(sku='G1',name='36 inch White Single Sink Bathroom Vanity with Quartz Top',stock=20,cost=60)}
+        self.enterContext(patch.object(l.watch.selection,'supply',return_value=supply))
         with l.database() as db:
             l.watch.add(db,'123')
             for i in range(5):
@@ -131,10 +135,41 @@ class LowesTest(unittest.TestCase):
                 data=dict(id='123',rating=4.2+i/10,reviews=20+i,price=100+i)
                 l.watch.record(db,'123',data,day)
                 l.watch.record(db,'123',data,day)
-                self.assertEqual(db.execute('SELECT count(*) FROM picks').fetchone()[0],int(i==4))
+                self.assertEqual(db.execute('SELECT count(*) FROM giga_picks').fetchone()[0],int(i==4))
+                self.assertEqual(db.execute('SELECT count(*) FROM picks').fetchone()[0],0)
             self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0],5)
-        self.assertEqual(l.status()['count'],1)
-        self.assertEqual(len(l.items(job)),1)
+        ref=l.selection_report()['library'][0]
+        self.assertEqual(ref['sku'],'G1')
+        self.assertEqual(ref['references'][0]['item']['id'],'123')
+        self.assertEqual(ref['references'][0]['metrics']['growth_pct'],20)
+        self.assertEqual(ref['references'][0]['metrics']['daily_max'],1)
+        self.assertEqual(len(l.items(job)),9)
+
+    def test_peer_and_inventory_gates(self):
+        s=l.watch.selection
+        product=dict(id='p',title='White Single Sink Bathroom Vanity with Ceramic Top',
+                     url='https://www.lowes.com/pd/White-30-in-vanity/123',price=150)
+        stock={'G1':dict(sku='G1',name="30'' White Double Sink Bathroom Vanity",stock=10)}
+        peers=[dict(product,id=str(i)) for i in range(8)]
+        r=l.watch.Rules()
+        self.assertEqual(s.Market(peers[:2],stock).evaluate(product,r,150)['pressure'],'样本不足')
+        result=s.Market(peers,stock).evaluate(product,r,150)
+        self.assertEqual(result['pressure'],'竞争偏高')
+        self.assertFalse(result['offers'])
+        self.assertEqual(result['spec']['width'],30)
+
+    def test_supply_only_in_stock(self):
+        path=l.DB.with_name('giga.db')
+        db=sqlite3.connect(path)
+        db.execute('CREATE TABLE products(sku,name,seller,image_url,updated,seller_available,discounted_price,price,category)')
+        for i,n in enumerate([None,0,12]):
+            db.execute("INSERT INTO products VALUES(?, '24 inch Bathroom Vanity', '', '', '', ?, 50, 70, 'Bathroom Vanities')",(str(i),n))
+        db.commit()
+        db.close()
+        with patch.object(l.watch.selection,'GIGA',path):
+            rows=l.watch.selection.supply()
+            self.assertEqual(list(rows),['2'])
+            self.assertEqual(rows['2']['cost'],50)
 
     def test_watch_rejects_gaps_drops_and_price_spikes(self):
         from datetime import date,timedelta
@@ -144,6 +179,9 @@ class LowesTest(unittest.TestCase):
         def approved():
             return l.watch.assess(samples,l.watch.Rules(),today)['approved']
         self.assertTrue(approved())
+        self.assertFalse(l.watch.assess(samples,l.watch.Rules(growth_pct=15),today)['approved'])
+        samples[days[2]]['price']=225
+        self.assertFalse(approved())
         samples[days[2]]['price']=255
         self.assertFalse(approved())
         samples[days[2]].update(price=200,reviews=50)

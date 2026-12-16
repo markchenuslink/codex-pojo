@@ -2,6 +2,8 @@
 import base64
 import json
 import math
+import sqlite3
+from backend import lowes_selection as selection
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -39,12 +41,17 @@ class Rules(BaseModel):
     growth: int = Field(2,ge=0)
     gain: float = Field(0.1,ge=0,le=5)
     swing: float = Field(15,ge=0,le=500)
+    daily_limit: float = Field(10,ge=0,le=500)
+    growth_pct: float = Field(0,ge=0,le=10000)
+    min_peers: int = Field(8,ge=3,le=500)
+    max_similar: int = Field(3,ge=0,le=500)
 
 
 def init(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS watchlist(pid TEXT PRIMARY KEY, joined TEXT, approved TEXT);
         CREATE TABLE IF NOT EXISTS samples(pid TEXT, day TEXT, body TEXT, PRIMARY KEY(pid,day));
+        CREATE TABLE IF NOT EXISTS giga_picks(sku TEXT, pid TEXT, day TEXT, evidence TEXT, PRIMARY KEY(sku,pid));
         CREATE TABLE IF NOT EXISTS watch_config(id INTEGER PRIMARY KEY, rules TEXT, last TEXT,
             queued INTEGER DEFAULT 0, running INTEGER DEFAULT 0, message TEXT DEFAULT '');
         UPDATE watch_config SET running=0,queued=1 WHERE running=1;
@@ -67,15 +74,21 @@ def assess(history,rules,today):
     reasons=[]
     if len(samples)<5: reasons.append(f'还需 {5-len(samples)} 个连续有效日')
     if str(today) not in history: reasons.append('今日待测')
-    delta=gain=swing=None
+    delta=gain=swing=growth_pct=daily_max=None
     if samples:
         last=samples[-1]
         if last['rating']<rules.rating: reasons.append('评分不足')
         if last['reviews']<rules.reviews: reasons.append('评论总数不足')
         if len(samples)>1:
             delta=last['reviews']-samples[0]['reviews']
+            if samples[0]['reviews']>0:
+                growth_pct=100*delta/samples[0]['reviews']
+            if rules.growth_pct and (growth_pct is None or growth_pct<rules.growth_pct):
+                reasons.append('评论增幅不足或基数为零')
             gain=round(last['rating']-samples[0]['rating'],4)
             prices=[s['price'] for s in samples]
+            daily_max=max(abs(b-a)*100/a for a,b in zip(prices,prices[1:]))
+            if daily_max>rules.daily_limit: reasons.append('单日价格波动过大')
             swing=round(100*(max(prices)-min(prices))/prices[0],6)
             if delta<rules.growth: reasons.append('评论增量不足')
             if gain<rules.gain: reasons.append('评分增幅不足')
@@ -83,6 +96,8 @@ def assess(history,rules,today):
             if any(a['reviews']>b['reviews'] for a,b in zip(samples,samples[1:])):
                 reasons.append('评论数回落')
     return dict(days=len(samples),delta=delta,gain=gain,swing=round(swing,2) if swing is not None else None,
+                growth_pct=round(growth_pct,2) if growth_pct is not None else None,
+                daily_max=round(daily_max,2) if daily_max is not None else None,
                 approved=not reasons,reason='、'.join(reasons) or '达标')
 
 
@@ -96,9 +111,15 @@ def record(db,pid,data,today):
     if not member or not valid(data) or data.get('id')!=pid: return False
     db.execute('INSERT OR IGNORE INTO samples VALUES(?,?,?)',(pid,str(today),json.dumps(data)))
     rules=Rules.model_validate_json(db.execute('SELECT rules FROM watch_config').fetchone()[0])
-    if assess(history(db,pid,member['joined']),rules,today)['approved']:
-        db.execute('INSERT OR IGNORE INTO picks VALUES(?)',(pid,))
-        db.execute('UPDATE watchlist SET approved=? WHERE pid=?',(str(today),pid))
+    samples=history(db,pid,member['joined'])
+    metrics=assess(samples,rules,today)
+    if metrics['approved']:
+        try:
+            selection.admit(db,pid,today,samples,metrics,rules)
+        except sqlite3.OperationalError as exc:
+            if 'locked' in str(exc) or 'unable to open' in str(exc) or 'no such table: products' in str(exc):
+                return True
+            raise
     return True
 
 

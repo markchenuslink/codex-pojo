@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import axios from 'axios'
+import LowesSupply from './LowesSupply.vue'
+const supply = ref<any>(null)
+const bookmarksOnly = ref(false)
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 
@@ -21,7 +24,7 @@ const page = ref(1)
 const running = computed(()=>status.value.jobs.find((j:any)=>['采集中','暂停中'].includes(j.state)))
 const choosing = computed(()=>props.view==='规则选品')
 const visible = computed(()=>items.value.filter(r=>
-  (props.view!=='选品库' || r.picked) &&
+  (!bookmarksOnly.value || r.picked) &&
   (!choosing.value || (r.rating!=null && r.rating>=stars.value && r.reviews!=null &&
     r.reviews>=reviews.value && r.price!=null && (ceiling.value==null || r.price<=ceiling.value))) &&
   (r.id+' '+r.title).toLowerCase().includes(query.value.trim().toLowerCase())
@@ -39,6 +42,14 @@ async function refresh(force=false){
       at.value=data.plan.at || '09:00'
     }
     status.value=data
+    if(['云仓匹配','选品库'].includes(props.view)){
+      const response=await api.get('/selection')
+      if(current!==version)return
+      supply.value=response.data
+      online.value=true
+      error.value=''
+      return
+    }
     if(props.view==='重点监测'){
       const response=await api.get('/watch')
       if(current!==version)return
@@ -48,7 +59,7 @@ async function refresh(force=false){
       error.value=''
       return
     }
-    const next=JSON.stringify([data.jobs[0],data.picks,job.value])
+    const next=JSON.stringify([data.jobs[0],data.bookmarks,job.value])
     if(force || signature!==next){
       const list=await api.get('/items',{params:{job:job.value}})
       if(current!==version) return
@@ -57,10 +68,11 @@ async function refresh(force=false){
     }
     online.value=true
     error.value=''
-  } catch {
+  } catch (e:any) {
     if(current===version) {
       online.value=false
-      error.value='Lowe’s 服务未连接，请运行 start-lowes.bat。Home Depot 可单独使用。'
+      supply.value=null
+      error.value=e.response?.data?.detail || 'Lowe’s 服务未连接，请运行 start-lowes.bat。Home Depot 可单独使用。'
     }
   }
 }
@@ -132,7 +144,7 @@ onUnmounted(()=>window.clearInterval(timer))
     </section>
     <section v-if="view==='重点监测'" class="box">
       <template v-if="rules">
-        <div class="tools"><b>连续 5 天 · 达标自动加入 Lowe’s 选品库</b>
+        <div class="tools"><b>连续 5 天 · 动销达标且竞争较低，匹配有货 GIGA SKU 入库</b>
           <el-switch v-model="rules.enabled" active-text="每日监测"/><input type="time" v-model="rules.at"/>
           <el-button :disabled="busy" @click="act('/watch/rules',rules,'put')">保存设置</el-button>
         </div>
@@ -142,6 +154,10 @@ onUnmounted(()=>window.clearInterval(timer))
           评论净增 ≥ <el-input-number v-model="rules.growth" :min="0" :precision="0"/>
           评分增幅 ≥ <el-input-number v-model="rules.gain" :step="0.1" :min="0" :max="5"/>
           价格波动 ≤ <el-input-number v-model="rules.swing" :min="0" :max="500"/>%
+          评论增幅 ≥ <el-input-number v-model="rules.growth_pct" :min="0" :max="10000"/>%
+          单日涨跌幅 ≤ <el-input-number v-model="rules.daily_limit" :min="0" :max="500"/>%
+          最少可比款 <el-input-number v-model="rules.min_peers" :precision="0" :min="3" :max="500"/>
+          最多相似款 <el-input-number v-model="rules.max_similar" :precision="0" :min="0" :max="500"/>
         </div>
         <p>按本机自然日取一次详情，缺测会中断连续天数。第 5 天起滚动评估，评论数不能回落。价格波动按最高价与最低价的差除以首日价格计算。入库后停止监测。</p>
         <div class="tools">
@@ -163,14 +179,18 @@ onUnmounted(()=>window.clearInterval(timer))
           <el-table-column label="评论净增" width="90"><template #default="{row}">{{row.metrics.delta??'—'}}</template></el-table-column>
           <el-table-column label="评分变化" width="90"><template #default="{row}">{{row.metrics.gain??'—'}}</template></el-table-column>
           <el-table-column label="价格波动" width="90"><template #default="{row}">{{row.metrics.swing==null?'—':row.metrics.swing+'%'}}</template></el-table-column>
-          <el-table-column label="入库判断" min-width="160"><template #default="{row}">{{row.admitted?'已于 '+row.admitted+' 入库':row.metrics.reason}}</template></el-table-column>
+          <el-table-column label="动销判断" min-width="160"><template #default="{row}">{{row.admitted?'已于 '+row.admitted+' 入库':row.metrics.approved?'动销达标，详见云仓匹配':row.metrics.reason}}</template></el-table-column>
           <el-table-column width="85"><template #default="{row}"><el-button link @click="act('/watch/member/'+row.id+'?selected=false',{},'put')">移出监测</el-button></template></el-table-column>
         </el-table>
       </template>
     </section>
+    <template v-else-if="view==='云仓匹配'||view==='选品库'">
+      <LowesSupply v-if="supply" :key="view" :data="supply" :library="view==='选品库'"/>
+    </template>
     <section v-else class="box">
       <div class="tools">
-        <b>{{job?'任务 #'+job:choosing?'候选商品':view==='选品库'?'已选商品':'全部商品'}} · {{visible.length}}</b>
+        <b>{{job?'任务 #'+job:choosing?'竞品初筛':'全部商品'}} · {{visible.length}}</b>
+        <el-checkbox v-model="bookmarksOnly" @change="page=1">仅看收藏</el-checkbox>
         <el-button v-if="job" link @click="job=0;refresh(true)">返回全部</el-button>
         <el-input v-model="query" placeholder="按标题或商品 ID 搜索" clearable style="width:225px"/>
       </div>
@@ -195,7 +215,7 @@ onUnmounted(()=>window.clearInterval(timer))
         <el-table-column label="重点监测" width="95" fixed="right"><template #default="{row}">
           <el-button link type="primary" :disabled="busy||!online||status.watching?.includes(row.id)" @click="act('/watch/member/'+row.id+'?selected=true',{},'put')">{{status.watching?.includes(row.id)?'已加入':'加入监测'}}</el-button>
         </template></el-table-column>
-        <el-table-column label="选品库" width="90" fixed="right"><template #default="{row}">
+        <el-table-column label="竞品收藏" width="90" fixed="right"><template #default="{row}">
           <el-button :disabled="busy || !online" link :type="row.picked?'info':'primary'" @click="act('/picks/'+row.id+'?selected='+!row.picked,{},'put')">{{row.picked?'移出':'加入'}}</el-button>
         </template></el-table-column>
       </el-table>

@@ -310,7 +310,26 @@ def status():
                       (SELECT count(*) FROM observations WHERE job=j.id) AS count
                       FROM jobs j ORDER BY id DESC LIMIT 50""")],
                     count=db.execute('SELECT count(DISTINCT pid) FROM observations').fetchone()[0],
-                    picks=db.execute('SELECT count(*) FROM picks').fetchone()[0])
+                    picks=db.execute('SELECT count(DISTINCT sku) FROM giga_picks').fetchone()[0],
+                    bookmarks=db.execute('SELECT count(*) FROM picks').fetchone()[0])
+
+
+@app.get('/selection')
+def selection_report():
+    from backend import lowes_selection as selection
+    try:
+        stock=selection.supply()
+    except sqlite3.Error:
+        raise HTTPException(503,'无法读取 GIGA 云仓库存，请检查本地同步数据')
+    with database() as db:
+        focus=watch.report(db)
+        rules=watch.Rules(**focus['rules'])
+        market=selection.Market(selection.catalog(db),stock)
+        for item in focus['items']:
+            sample=item['samples'][0] if item['samples'] else item
+            item['market']=market.evaluate(item,rules,sample.get('price'))
+        return dict(items=focus['items'],rules=focus['rules'],stock=len(stock),
+                    library=selection.library(db,stock))
 
 
 @app.get('/watch')

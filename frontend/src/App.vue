@@ -113,7 +113,7 @@ function switchMarket(value:string) {
 }
 const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods],
   ...(market.value==='hd' ? [['采集任务', Refresh],['AI 选品', TrendCharts],['选品库', CollectionTag]]
-    : [['采集任务', Refresh],['重点监测',DataBoard],['规则选品', TrendCharts],['选品库', CollectionTag]]),
+    : [['采集任务', Refresh],['重点监测',DataBoard],['规则选品', TrendCharts],['云仓匹配', Goods],['选品库', CollectionTag]]),
   ['Listing 审核', EditPen], ['供应商', Shop], ['设置', Setting]] as any[])
 const isCategory = computed(() => categories.value.some(c => c.name === active.value))
 
@@ -184,7 +184,7 @@ onUnmounted(() => clearInterval(captureTimer))
           </div>
         </template>
         <div v-if="name==='Listing 审核'" class="navlabel">运营管理</div>
-        <div v-if="market==='lowes' && ['采集任务','重点监测','规则选品','选品库'].includes(name)" class="nav"
+        <div v-if="market==='lowes' && ['采集任务','重点监测','规则选品','云仓匹配','选品库'].includes(name)" class="nav"
              :class="{on:active==='Lowe’s' && lowView===name}" @click="active='Lowe’s';lowView=name">
           <el-icon><component :is="icon"/></el-icon><span>{{name}}</span>
         </div>
