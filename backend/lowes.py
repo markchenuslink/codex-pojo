@@ -23,6 +23,17 @@ NAME = "LOWE'S1P-TOOLCAT"
 ROOT = Path(__file__).resolve().parent.parent
 DB = ROOT / 'lowes.db'
 CATEGORY = 'https://www.lowes.com/pl/bathroom-vanities-vanity-tops/bathroom-vanities/4294684461'
+WIDTHS = {24:'1222019142931',30:'1222018338574',36:'1222018159828',
+          48:'1222017176725',60:'1222015568011',72:'1222014584908',
+          18:'1222019947288',20:'1222019262095',28:'1222019023767'}
+ROOTS = [('全类目',CATEGORY)] + [
+    (f'{w} 英寸',f'{CATEGORY.rsplit("/",1)[0]}/{w}-in/4294684461-{key}') for w,key in WIDTHS.items()]
+
+
+def page_url(root,page,newest):
+    params = [f'offset={(page-1)*24}'] if page>1 else []
+    if newest: params.append('sortMethod=sortBy_newestArrivals')
+    return root + ('?'+'&'.join(params) if params else '')
 SCRIPT = base64.b64encode(Path(__file__).with_name('lowes_listing.js').read_bytes()).decode()
 guard = threading.Lock()
 
@@ -60,6 +71,9 @@ def init():
         db.execute('UPDATE plan SET quantity=pages*24 WHERE quantity IS NULL')
         if 'baseline' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
             db.execute('ALTER TABLE jobs ADD COLUMN baseline INTEGER DEFAULT 0')
+        if 'branch' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
+            db.execute('ALTER TABLE jobs ADD COLUMN branch INTEGER DEFAULT 0')
+            db.execute('ALTER TABLE jobs ADD COLUMN cursor_page INTEGER')
         watch.init(db)
         db.execute("UPDATE jobs SET state='已暂停' WHERE state='暂停中'")
         db.execute("UPDATE jobs SET state='待续采',message='等待从断点恢复' WHERE state='采集中'")
@@ -76,11 +90,15 @@ def paused(job):
         return db.execute('SELECT state FROM jobs WHERE id=?',(job,)).fetchone()[0] != '采集中'
 
 
-def save(job, page, rows):
+def save(job, page, rows, cursor=None):
     with database() as db:
         db.executemany('INSERT OR REPLACE INTO observations VALUES(?,?,?)',
                        [(job,r['id'],json.dumps(r,ensure_ascii=False)) for r in rows])
-        db.execute("UPDATE jobs SET done=?,message='' WHERE id=?",(page,job))
+        if cursor:
+            db.execute("UPDATE jobs SET done=?,branch=?,cursor_page=?,message=? WHERE id=?",
+                       (page,*cursor,job))
+        else:
+            db.execute("UPDATE jobs SET done=?,message='' WHERE id=?",(page,job))
 
 
 def today_ids(db, day):
@@ -97,15 +115,22 @@ def listing(job,args,target,url,page,seen,remaining):
                         '--timeout','45000',json_result=target is None)
             if target is None:
                 target = nested(visit,'targetId')
-            for _ in range(7):
+            for probe in range(7):
                 if paused(job): return None,target
                 time.sleep(2)
                 result = nested(cli('page','exec',*args,'--target-id',target,'--base64',SCRIPT),'result')
                 if not isinstance(result,dict): raise ValueError('页面未就绪')
                 if result.get('error'): raise ValueError(result['error'])
+                if result.get('root',url.split('?')[0])!=url.split('?')[0]:
+                    raise ValueError('返回类目与目标分区不符')
+                if 'sortBy_newestArrivals' in url and result.get('newest') is False:
+                    if not probe: continue
+                    raise ValueError('最新上架排序未生效')
                 if result.get('offset') != (page-1)*24: raise ValueError('分页位置不符')
                 fresh = {r['id'] for r in result['rows']} - seen
-                if len(fresh)>=remaining or (len(result['rows'])>=24 and result.get('next')):
+                if len(fresh)>=remaining or (result.get('cards',len(result['rows']))>=24 and
+                        (result.get('next') or result.get('last',0)>=page*24 or page==25
+                         or (result.get('total') or 0)>page*24)):
                     return result,target
             if retry==2 and result['rows']: return result,target
             raise ValueError('商品或分页未加载完整')
@@ -143,11 +168,17 @@ def collect(job, quantity, daily=False, attempt=0):
         store_cleanup.remember(STORE)
         args = ('--store-id',STORE,'--session',session)
         target = None
-        page = max(0,task['done']-1)
-        url = CATEGORY + (f'?offset={page*24}' if page else '')
+        newest=bool(task['only_new'])
+        roots=ROOTS if newest else ROOTS[:1]
+        branch=task['branch']
+        # Old top-seller offsets cannot be carried over to New Arrivals.
+        page=task['cursor_page'] or (1 if newest and not own else max(1,task['done']))
+        scanned=task['done']
         visited = set()
+        stale=0
         while remaining>0:
-            page += 1
+            label,root=roots[branch]
+            url=page_url(root,page,newest)
             if paused(job): return
             if daily and str(datetime.now().date())!=day:
                 raise ValueError('已跨日，停止本次采集')
@@ -156,24 +187,39 @@ def collect(job, quantity, daily=False, attempt=0):
             rows = result['rows']
             if not rows: raise ValueError('未读到商品，请检查买家页是否加载完成')
             fingerprint = frozenset(r['id'] for r in rows)
-            if fingerprint in visited:
-                raise ValueError('分页重复，已保留已采商品')
-            visited.add(fingerprint)
+            repeated=(branch,fingerprint) in visited
+            visited.add((branch,fingerprint))
             if paused(job): return
             if daily and str(datetime.now().date())!=day:
                 raise ValueError('已跨日，停止本次采集')
             unique = {r['id']:r for r in rows if r['id'] not in seen}
             batch = list(unique.values())[:remaining]
-            save(job,page,batch)
             seen.update(r['id'] for r in batch)
             remaining -= len(batch)
-            if not remaining: break
-            if not result.get('next'):
-                state(job,'不完整',f'刷新后仍无下一页，已达 {quantity-remaining}/{quantity}')
-                return
-            url = result['next']
-            if url.split('?')[0]!=CATEGORY or parse_qs(urlsplit(url).query).get('offset')!=[str(page*24)]:
+            scanned+=1
+            stale=0 if batch else stale+1
+            link=result.get('next')
+            if link and (link.split('?')[0]!=root or parse_qs(urlsplit(link).query).get('offset')!=[str(page*24)]):
+                save(job,scanned,batch,(branch,page,'分页异常'))
                 raise ValueError('下一页超出浴室柜类目，已停止')
+            advance = bool(link or result.get('last',0)>=page*24 or (result.get('total') or 0)>page*24)
+            # When lazy loading hides pagination, probe only the adjacent page
+            # inside the confirmed 25-page window, checking the returned offset.
+            if newest and page<25 and result.get('cards',0)>=24 and not result.get('last') and not result.get('total'):
+                advance=True
+            next_branch,next_page=branch,page+1
+            if repeated or not advance or page>=25 or (newest and stale>=4):
+                next_branch,next_page=branch+1,1
+                stale=0
+            exhausted=next_branch>=len(roots)
+            progress=f'{label} · 第 {page} 页 · 识别 {len(rows)} 件 · 跳过 {len(rows)-len(batch)} 件 · 新增 {len(batch)} 件'
+            if result.get('filled'): progress+=f" · 清单补齐 {result['filled']} 件"
+            save(job,scanned,batch,(branch if exhausted else next_branch,page if exhausted else next_page,progress))
+            if not remaining: break
+            if exhausted:
+                state(job,'不完整',f'可用分页已扫描，已达 {quantity-remaining}/{quantity}')
+                return
+            branch,page=next_branch,next_page
         state(job,'完成','')
     except Exception as exc:
         if (attempt==0 and not paused(job) and not access_blocked(str(exc))

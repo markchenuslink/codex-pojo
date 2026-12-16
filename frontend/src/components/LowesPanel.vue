@@ -124,13 +124,18 @@ onUnmounted(()=>window.clearInterval(timer))
         <el-button type="primary" :disabled="!!blocked" @click="act('/jobs',{quantity,daily,only_new:onlyNew})">{{blocked || '立即采集'}}</el-button>
         <el-button v-if="running" :disabled="busy || running.state==='暂停中'" @click="act('/jobs/'+running.id+'/pause')">暂停采集</el-button>
       </div>
-      <p>今日已采 {{status.today || 0}} 件。{{onlyNew?'跳过 Lowe’s 全部历史商品 ID，只按首次发现的商品计数。':daily?'只补足今日目标，已采商品不重复计入。':'按本次任务去重，可重新采集历史商品。'}} 加载异常时自动刷新，访问受限时保留断点。</p>
+      <div v-if="running?.quantity" class="progress">
+        <b>#{{running.id}} · {{running.only_new?'新增商品':running.daily?'今日累计':'本次采集'}} {{running.count+running.baseline}} / {{running.quantity}}</b>
+        <el-progress :percentage="Math.min(100,Math.floor((running.count+running.baseline)*100/running.quantity))"/>
+        <small>{{running.message || '正在连接紫鸟店铺并读取商品…'}}</small>
+      </div>
+      <p>今日已采 {{status.today || 0}} 件。{{onlyNew?'按最新上架排序，先查全类目，再按宽度分区补采。仅计 Lowe’s 库中从未出现过的商品 ID。':daily?'只补足今日目标，已采商品不重复计入。':'按本次任务去重，可重新采集历史商品。'}} 加载异常时自动刷新，访问受限时保留断点。</p>
       <el-alert v-if="status.watch?.running" type="info" :closable="false"
         :title="'Lowe’s 店铺正在执行重点监测 · '+status.watch.message"
         description="监测和列表采集共用一个紫鸟店铺。监测结束后按钮会自动恢复，也可到「重点监测」停止本次监测。"/>
       <div class="tools">
         <b>每日执行</b><input v-model="at" type="time"/>
-        <el-button :disabled="!online || busy || !at || !quantity" @click="act('/plan',{at,quantity,daily,only_new:onlyNew},'put')">保存计划</el-button>
+        <el-button :disabled="!online || busy || !at || !quantity" @click="act('/plan',{at,quantity,daily,only_new:onlyNew},'put')">{{status.plan.at?'更新每日计划':'启用每日计划'}}</el-button>
         <el-button v-if="status.plan.at" :disabled="busy" @click="act('/plan',{at:'',quantity:status.plan.quantity,daily:!!status.plan.daily,only_new:!!status.plan.only_new},'put')">停用</el-button>
         <span v-if="status.plan.at">已保存 {{status.plan.only_new?'只采新品':status.plan.daily?'每日累计':'每次'}} {{status.plan.quantity}} 件</span>
         <small>本机时间 · 每天一次 · 当天已过设定时间将立即补跑</small>
@@ -228,6 +233,8 @@ onUnmounted(()=>window.clearInterval(timer))
   </div>
 </template>
 <style scoped>
+.progress{padding:14px 18px;background:#f0f6ff;border-radius:8px;color:#19457e}
+.progress .el-progress{margin:7px 0}
 .summary{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:18px 0}
 .summary>div,.box{background:white;border:1px solid #dfe7f0;border-radius:12px;padding:18px;margin-bottom:12px}
 .summary>div,small,p{color:#64748b;font-size:13px}

@@ -116,9 +116,26 @@ class LowesTest(unittest.TestCase):
                dict(targetId='tab'),TimeoutError(),None,dict(result=result),None]) as calls, patch.object(l.time,'sleep'):
             l.guard.acquire()
             l.collect(job,3)
-        self.assertIn(l.CATEGORY+'?offset=24',calls.call_args_list[4].args)
+        self.assertIn(l.CATEGORY+'?offset=24&sortMethod=sortBy_newestArrivals',calls.call_args_list[4].args)
         self.assertEqual({r['id'] for r in l.items(job)},{'2','3','4'})
         self.assertEqual(l.status()['jobs'][0]['state'],'完成')
+
+    def test_new_arrivals_keeps_sort_and_switches_width(self):
+        job=self.job()
+        with l.database() as db:
+            db.execute('UPDATE jobs SET only_new=1,done=3 WHERE id=?',(job,))
+        first=dict(rows=[dict(id=str(i)) for i in range(24)],cards=24,offset=0,last=576,newest=True)
+        second=dict(first,offset=24,next=l.CATEGORY+'?offset=48')
+        third=dict(rows=[dict(id='100')],offset=0,newest=True,root=l.ROOTS[1][1])
+        with patch.object(l,'cli',side_effect=[dict(cli_session_id='test'),None,
+              dict(targetId='buyer'),dict(result=first),None,dict(result=second),None,dict(result=third),None]) as call,patch.object(l.time,'sleep'):
+            l.guard.acquire()
+            l.collect(job,25)
+        self.assertIn(l.page_url(l.CATEGORY,1,True),call.call_args_list[2].args)
+        self.assertIn(l.page_url(l.CATEGORY,2,True),call.call_args_list[4].args)
+        self.assertIn(l.page_url(l.ROOTS[1][1],1,True),call.call_args_list[6].args)
+        self.assertEqual(l.status()['jobs'][0]['state'],'完成')
+        self.assertEqual(len(l.items(job)),25)
 
     def test_five_days_distinct_and_idempotent(self):
         from datetime import date,timedelta
