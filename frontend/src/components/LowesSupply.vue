@@ -15,6 +15,35 @@ function trend(samples:any[]){
 }
 const match=(text:string)=>text.toLowerCase().includes(query.value.trim().toLowerCase())
 const ready=(r:any)=>r.market.pressure==='竞争较低' && r.market.offers.length>0
+const review=ref<any>(null)
+const preview=computed(()=>props.data.items.filter(ready))
+function inspect(item:any,offer:any,admission?:any,current?:any){
+  const market=admission?.market??item.market
+  const samples=admission?Object.entries(admission.samples).map(([day,v])=>Object.assign({day},v)):item.samples
+  const {id,title,url,image,price,high,started}=item
+  review.value={
+    status:'待人工或模型复核，尚未调用 AI',admissionDay:admission?.day??null,
+    lowes:{id,title,url,image,price,high,started},
+    giga:admission?current:offer,
+    evidence:{daily:trend(samples),metrics:admission?.metrics??item.metrics,
+      competition:market,match:offer,rules:admission?.rules??props.data.rules},
+    checks:[
+      '打开 Lowe’s 对应商品详情并按 SKU 调取 GIGA 详情。确认具体变体、宽深高、盆数、安装、台面材质、配件和图片；列出相符、冲突、未知及各自证据。关键规格冲突时不可判为同款。',
+      '结合连续五日的评论增长、评分变化和每日价格，检查促销降价或多规格共用评论是否可能解释增长。不能把评论当作销量。',
+      '逐个核对同价位竞品的实际配置和售价，判断替代性、差异化和样本覆盖。样本不足时保留不确定性。',
+      '核对库存时点、供货价、运费、平台费和售后成本。成本不全时不得推断净利润。'
+    ],
+    output:'分别回答是否可替代、是否有销售潜力。列出支持证据、反证、来源链接或 SKU、采集日期、缺失项以及建议试销、暂缓或排除的理由。'
+  }
+}
+function download(){
+  const url=URL.createObjectURL(new Blob([JSON.stringify(review.value,null,2)],{type:'application/json'}))
+  const a=document.createElement('a')
+  a.href=url
+  a.download='Lowes-'+review.value.lowes.id+'-'+review.value.evidence.match.sku+'.json'
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(url),1000)
+}
 const rows=computed(()=>props.data.items.filter((r:any)=>
   (!only.value||ready(r)) && match([r.title,r.id,...r.market.offers.map((p:any)=>p.sku+' '+p.name)].join(' ')))
   .sort((a:any,b:any)=>Number(ready(b))-Number(ready(a))||Number(b.metrics.approved)-Number(a.metrics.approved)||
@@ -31,9 +60,36 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
     <p v-if="!library">可匹配云仓商品 {{data.stock}} 件。按宽度 ±1 英寸、盆数、安装方式与台面筛选，至少两项属性相符且匹配分 ≥65。规格来自标题或链接，款式和尺寸需复核。</p>
     <p v-if="!library">竞争只看已采 Lowe’s 同规格、价格区间与参考价 ±25% 重叠的商品。至少 {{data.rules.min_peers}} 件可比样本且相似款不超过 {{data.rules.max_similar}} 件才标记竞争较低。评论和评分变化仅作动销参考。</p>
     <p v-else>按 GIGA SKU 合并，显示最新同步库存及供货价。展开可查看入库时的竞品、五日指标和匹配依据。缺货或已下架的货源仅保留历史参考。</p>
+    <div v-if="library" class="detail">
+      <b>AI 复核准备 · 尚未接入模型</b>
+      <p>重点监测 {{data.items.length}} 件，其中 {{preview.length}} 件竞争较低且有相似货源，{{preview.filter((r:any)=>r.metrics.days===5).length}} 件已有连续五日数据。候选仅作预览，不计入选品库。</p>
+      <el-button v-if="preview.length" type="primary" plain @click="inspect(preview[0],preview[0].market.offers[0])">查看候选复核示例</el-button>
+      <p>在「云仓匹配」展开任意商品，可按 SKU 查看并导出复核依据。</p>
+    </div>
+    <el-drawer :model-value="!!review" title="竞品与销售潜力复核依据" size="min(680px,95vw)" @close="review=null">
+      <template v-if="review">
+        <el-tag type="info">{{review.status}}</el-tag>
+        <h3>商品是否可替代</h3>
+        <a :href="review.lowes.url" target="_blank" rel="noopener">Lowe’s #{{review.lowes.id}} · {{review.lowes.title}} ↗</a>
+        <p>GIGA {{review.evidence.match.sku}} · {{review.evidence.match.name}}</p>
+        <div class="offer"><img v-if="review.lowes.image" :src="review.lowes.image" alt="Lowe’s 商品" referrerpolicy="no-referrer"/><img v-if="review.evidence.match.image_url" :src="review.evidence.match.image_url" alt="GIGA 商品" referrerpolicy="no-referrer"/></div>
+        <p>规则匹配 {{review.evidence.match.score}} 分 · 推断相符 {{review.evidence.match.matches.join('、')}}。差异 {{review.evidence.match.differences.join('、')||'未检出，仍需核实双方详情'}}。</p>
+        <h3>是否有销售潜力</h3>
+        <p>可比 {{review.evidence.competition.peers}} 件 · 相似 {{review.evidence.competition.similar}} 件 · {{review.evidence.competition.pressure}}</p>
+        <p v-for="x in review.evidence.competition.examples" :key="x.id"><a :href="x.url" target="_blank" rel="noopener">{{x.title}} ↗</a></p>
+        <p>有效 {{review.evidence.metrics.days}} / 5 天 · 评论净增 {{signed(review.evidence.metrics.delta)}}（{{pct(review.evidence.metrics.growth_pct)}}） · 评分变化 {{signed(review.evidence.metrics.gain)}} · 最大单日涨跌幅 {{pct(review.evidence.metrics.daily_max)}}</p>
+        <p v-for="s in review.evidence.daily" :key="s.day">{{s.day}}　{{money(s.price)}}　{{s.change}}　评分 {{s.rating}}　评论 {{s.reviews}}</p>
+        <p>GIGA 本地同步 {{review.giga?.updated||'时间待核实'}} · 供应商库存 {{review.giga?.stock??'不可用'}} · 供货价 {{money(review.giga?.cost)}}</p>
+        <h3>模型需要核实的证据</h3>
+        <ol><li v-for="q in review.checks" :key="q">{{q}}</li></ol>
+        <p>{{review.output}}</p>
+        <el-button type="primary" @click="download">导出本地复核资料 JSON</el-button>
+      </template>
+    </el-drawer>
     <el-table v-if="library" :data="picks" row-key="sku" empty-text="暂无符合条件的 GIGA 商品，可到云仓匹配查看进度">
       <el-table-column type="expand"><template #default="{row}">
         <div class="detail" v-for="ref in row.references" :key="ref.item.id">
+          <el-button link type="primary" @click="inspect(ref.item,ref.match,ref,row.product)">查看复核依据</el-button>
           <a :href="ref.item.url" target="_blank" rel="noopener">{{ref.item.title}}</a>
           <p>{{ref.day}} 入库 · {{ref.match.score}} 分 · {{ref.match.matches.join('、')}} · 参考价 {{money(ref.samples[ref.day].price)}} · 当时供货价 {{money(ref.match.cost)}}</p>
           <p>评论净增 {{signed(ref.metrics.delta)}}（{{pct(ref.metrics.growth_pct)}}） · 评分变化 {{signed(ref.metrics.gain)}} · 最大单日波动 {{pct(ref.metrics.daily_max)}} · 五日波动 {{pct(ref.metrics.swing)}} · 相似款 {{ref.market.similar}} / 可比 {{ref.market.peers}}</p>
@@ -55,6 +111,7 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
           <b>{{row.market.spec.width?row.market.spec.width+' 英寸 · '+row.market.spec.source:'宽度未确认'}}　{{row.metrics.reason}}</b>
           <p v-for="s in trend(row.samples)" :key="s.day">{{s.day}}　{{money(s.price)}}　日涨跌 {{s.change}}　评分 {{s.rating}}　评论 {{s.reviews}}</p>
           <div v-for="p in row.market.offers" :key="p.sku" class="offer">
+            <el-button link type="primary" @click="inspect(row,p)">复核依据</el-button>
             <img v-if="p.image_url" :src="p.image_url" loading="lazy" referrerpolicy="no-referrer"/>
             <div><b>{{p.sku}} · {{p.width}} 英寸 · {{p.score}} 分</b>　{{p.seller}}　{{money(p.cost)}}　库存 {{p.stock}}<br/>{{p.name}}
               <p>相符　{{p.matches.join('、')}}　{{p.differences.length?'差异　'+p.differences.join('、'):''}}</p>

@@ -22,6 +22,8 @@ const busy = ref(false), error = ref(''), online = ref(false)
 const query = ref(''), stars = ref(4), reviews = ref(20), ceiling = ref<number>()
 const page = ref(1)
 const running = computed(()=>status.value.jobs.find((j:any)=>['采集中','暂停中'].includes(j.state)))
+const blocked = computed(()=> !online.value ? '服务未连接' : running.value ? '采集任务执行中' :
+  status.value.watch?.running ? '重点监测中' : busy.value ? '正在提交' : !quantity.value ? '请填写数量' : '')
 const choosing = computed(()=>props.view==='规则选品')
 const visible = computed(()=>items.value.filter(r=>
   (!bookmarksOnly.value || r.picked) &&
@@ -119,11 +121,13 @@ onUnmounted(()=>window.clearInterval(timer))
       <div class="tools">
         <el-radio-group v-model="mode"><el-radio-button value="new">只采新品</el-radio-button><el-radio-button value="run">本次采集</el-radio-button><el-radio-button value="daily">今日累计</el-radio-button></el-radio-group>
         <el-input-number v-model="quantity" :min="1" :max="100000" :precision="0" style="width:145px"/>件不同商品
-        <el-button type="primary" :disabled="!online || !!running || busy || !quantity || status.watch?.running" @click="act('/jobs',{quantity,daily,only_new:onlyNew})">立即采集</el-button>
+        <el-button type="primary" :disabled="!!blocked" @click="act('/jobs',{quantity,daily,only_new:onlyNew})">{{blocked || '立即采集'}}</el-button>
         <el-button v-if="running" :disabled="busy || running.state==='暂停中'" @click="act('/jobs/'+running.id+'/pause')">暂停采集</el-button>
       </div>
       <p>今日已采 {{status.today || 0}} 件。{{onlyNew?'跳过 Lowe’s 全部历史商品 ID，只按首次发现的商品计数。':daily?'只补足今日目标，已采商品不重复计入。':'按本次任务去重，可重新采集历史商品。'}} 加载异常时自动刷新，访问受限时保留断点。</p>
-      <p v-if="status.watch?.running">店铺正在执行重点监测，结束后可采集新品。</p>
+      <el-alert v-if="status.watch?.running" type="info" :closable="false"
+        :title="'Lowe’s 店铺正在执行重点监测 · '+status.watch.message"
+        description="监测和列表采集共用一个紫鸟店铺。监测结束后按钮会自动恢复，也可到「重点监测」停止本次监测。"/>
       <div class="tools">
         <b>每日执行</b><input v-model="at" type="time"/>
         <el-button :disabled="!online || busy || !at || !quantity" @click="act('/plan',{at,quantity,daily,only_new:onlyNew},'put')">保存计划</el-button>
