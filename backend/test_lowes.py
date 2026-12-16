@@ -44,7 +44,7 @@ class LowesTest(unittest.TestCase):
               dict(targetId='buyer'),dict(result=dict(offset=0,rows=[dict(id=str(n)) for n in range(24)],
               next='https://www.homedepot.com/?offset=24')),None]) as call, patch.object(l.time,'sleep'):
             l.guard.acquire()
-            l.collect(job,2)
+            l.collect(job,48)
         self.assertIn("LOWE'S1P-TOOLCAT",call.call_args_list[1].args)
         self.assertIn('27509020952222',call.call_args_list[2].args)
         self.assertIn('--new-page',call.call_args_list[2].args)
@@ -55,18 +55,19 @@ class LowesTest(unittest.TestCase):
     def test_second_page_without_visit_payload(self):
         job = self.job()
         first = dict(offset=0,rows=[dict(id=str(i)) for i in range(24)],next=l.CATEGORY+'?offset=24')
-        second = dict(offset=24,rows=[dict(id=str(i)) for i in range(24,48)])
+        second = dict(offset=24,rows=[dict(id=str(i)) for i in range(23,47)])
         with patch.object(l,'cli',side_effect=[dict(cli_session_id='test'),None,
               dict(targetId='buyer'),dict(result=first),None,dict(result=second),None]) as call, patch.object(l.time,'sleep'):
             l.guard.acquire()
-            l.collect(job,2)
+            l.collect(job,25)
         self.assertFalse(call.call_args_list[4].kwargs['json_result'])
         self.assertIn('buyer',call.call_args_list[4].args)
-        self.assertEqual(l.status()['count'],48)
+        self.assertEqual(l.status()['count'],25)
+        self.assertEqual({r['id'] for r in l.items()},set(map(str,range(25))))
         self.assertEqual(l.status()['jobs'][0]['state'],'完成')
 
     def test_plan_and_lock(self):
-        l.plan(l.Plan(at='00:00',pages=2))
+        l.plan(l.Plan(at='00:00',quantity=35,daily=True))
         with l.guard:
             l.tick()
             self.assertFalse(l.status()['jobs'])
@@ -78,7 +79,22 @@ class LowesTest(unittest.TestCase):
                 l.guard.release()
             l.tick()
         self.assertEqual(len(l.status()['jobs']),1)
-        self.assertEqual(l.status()['jobs'][0]['pages'],2)
+        self.assertEqual(l.status()['jobs'][0]['quantity'],35)
+        self.assertTrue(l.status()['jobs'][0]['daily'])
+
+    def test_daily_topup_and_skip(self):
+        first = self.job()
+        l.save(first,1,[dict(id='1')])
+        with l.database() as db:
+            db.execute('UPDATE jobs SET started=?',(str(l.datetime.now().date()),))
+        with patch.object(l,'cli',side_effect=[dict(cli_session_id='test'),None,
+              dict(targetId='buyer'),dict(result=dict(offset=0,rows=[dict(id=str(n)) for n in (1,2,2,3)])),None]) as call, patch.object(l.time,'sleep'), patch.object(l.threading,'Thread') as thread:
+            for _ in range(2):
+                l.start(2,True)
+                l.collect(*thread.call_args.kwargs['args'])
+            self.assertEqual(call.call_count,5)
+            self.assertEqual(l.status()['today'],2)
+            self.assertEqual([j['count'] for j in l.status()['jobs']],[0,1,1])
 
     def test_pause_is_job_specific(self):
         a,b=self.job(),self.job()

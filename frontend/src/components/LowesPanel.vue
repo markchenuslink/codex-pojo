@@ -7,7 +7,7 @@ const props = defineProps<{view:string}>()
 const api = axios.create({baseURL:'http://127.0.0.1:8002',timeout:10000})
 const status = ref<any>({jobs:[],plan:{},count:0,picks:0})
 const items = ref<any[]>([])
-const job = ref(0), pages = ref(1), at = ref('09:00')
+const job = ref(0), quantity = ref(24), daily = ref(false), at = ref('09:00')
 const busy = ref(false), error = ref(''), online = ref(false)
 const query = ref(''), stars = ref(4), reviews = ref(20), ceiling = ref<number>()
 const page = ref(1)
@@ -26,8 +26,9 @@ async function refresh(force=false){
   try {
     const {data}=await api.get('/status')
     if(current!==version) return
-    if(!online.value) {
-      pages.value=data.plan.pages
+    if(!online.value || quantity.value==null) {
+      quantity.value=data.plan.quantity
+      daily.value=!!data.plan.daily
       at.value=data.plan.at || '09:00'
     }
     status.value=data
@@ -78,21 +79,24 @@ onUnmounted(()=>window.clearInterval(timer))
     </div>
     <section v-if="view==='采集任务'" class="box">
       <div class="tools">
-        <b>每次采集</b><el-input-number v-model="pages" :min="1" :max="50" :precision="0" style="width:120px"/>页
-        <el-button type="primary" :disabled="!online || !!running || busy || !pages" @click="act('/jobs',{pages})">立即采集</el-button>
+        <el-radio-group v-model="daily"><el-radio-button :value="false">本次采集</el-radio-button><el-radio-button :value="true">今日累计</el-radio-button></el-radio-group>
+        <el-input-number v-model="quantity" :min="1" :max="100000" :precision="0" style="width:145px"/>件不同商品
+        <el-button type="primary" :disabled="!online || !!running || busy || !quantity" @click="act('/jobs',{quantity,daily})">立即采集</el-button>
         <el-button v-if="running" :disabled="busy || running.state==='暂停中'" @click="act('/jobs/'+running.id+'/pause')">暂停采集</el-button>
       </div>
+      <p>今日已采 {{status.today || 0}} 件。{{daily?'只补足今日目标，已采商品不重复计入。':'按本次任务去重，可重新采集历史商品。'}} 保存计划时使用上方数量和模式。</p>
       <div class="tools">
         <b>每日执行</b><input v-model="at" type="time"/>
-        <el-button :disabled="!online || busy || !at || !pages" @click="act('/plan',{at,pages},'put')">保存计划</el-button>
-        <el-button v-if="status.plan.at" :disabled="busy" @click="act('/plan',{at:'',pages:status.plan.pages},'put')">停用</el-button>
+        <el-button :disabled="!online || busy || !at || !quantity" @click="act('/plan',{at,quantity,daily},'put')">保存计划</el-button>
+        <el-button v-if="status.plan.at" :disabled="busy" @click="act('/plan',{at:'',quantity:status.plan.quantity,daily:!!status.plan.daily},'put')">停用</el-button>
+        <span v-if="status.plan.at">已保存 {{status.plan.daily?'每日累计':'每次'}} {{status.plan.quantity}} 件</span>
         <small>本机时间 · 每天一次 · 当天已过设定时间将立即补跑</small>
       </div>
       <el-table :data="status.jobs" max-height="260" empty-text="暂无采集记录">
         <el-table-column label="开始时间" min-width="165"><template #default="{row}">{{row.started.replace('T',' ')}}</template></el-table-column>
         <el-table-column prop="state" label="状态" width="90"/>
-        <el-table-column label="页数" width="75"><template #default="{row}">{{row.done}} / {{row.pages}}</template></el-table-column>
-        <el-table-column prop="count" label="商品" width="70"/>
+        <el-table-column label="目标进度" width="170"><template #default="{row}">{{row.quantity ? (row.daily?'今日 ':'本次 ')+(row.baseline+row.count)+' / '+row.quantity : row.done+' / '+row.pages+' 页'}}</template></el-table-column>
+        <el-table-column prop="count" label="本次采集" width="92"/>
         <el-table-column prop="message" label="说明" min-width="140"/>
         <el-table-column width="100"><template #default="{row}"><el-button link type="primary" @click="job=row.id;page=1;refresh(true)">查看本次</el-button></template></el-table-column>
       </el-table>

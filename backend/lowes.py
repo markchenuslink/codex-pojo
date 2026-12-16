@@ -44,8 +44,17 @@ def init():
         CREATE INDEX IF NOT EXISTS product_history ON observations(pid,job);
         CREATE TABLE IF NOT EXISTS picks(pid TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS plan(id INTEGER PRIMARY KEY, at TEXT, pages INTEGER, last TEXT);
-        INSERT OR IGNORE INTO plan VALUES(1,'',1,'');
+        INSERT OR IGNORE INTO plan(id,at,pages,last) VALUES(1,'',1,'');
         """)
+        for table in ('jobs','plan'):
+            columns = {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}
+            if 'quantity' not in columns:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN quantity INTEGER')
+            if 'daily' not in columns:
+                db.execute(f'ALTER TABLE {table} ADD COLUMN daily INTEGER DEFAULT 0')
+        db.execute('UPDATE plan SET quantity=pages*24 WHERE quantity IS NULL')
+        if 'baseline' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
+            db.execute('ALTER TABLE jobs ADD COLUMN baseline INTEGER DEFAULT 0')
         db.execute("UPDATE jobs SET state='中断',message='服务已重启，已保存完成页' WHERE state IN ('采集中','暂停中')")
 
 
@@ -66,9 +75,21 @@ def save(job, page, rows):
         db.execute('UPDATE jobs SET done=? WHERE id=?',(page,job))
 
 
-def collect(job, pages):
+def today_ids(db, day):
+    return {r[0] for r in db.execute("""SELECT DISTINCT pid FROM observations
+        JOIN jobs ON jobs.id=observations.job WHERE substr(started,1,10)=?""",(day,))}
+
+
+def collect(job, quantity, daily=False):
     session = None
     try:
+        with database() as db:
+            day = db.execute('SELECT started FROM jobs WHERE id=?',(job,)).fetchone()[0][:10]
+            seen = today_ids(db,day) if daily else set()
+            db.execute('UPDATE jobs SET baseline=? WHERE id=?',(len(seen),job))
+        if len(seen)>=quantity:
+            state(job,'完成','今日已达目标，无需重复采集')
+            return
         session = nested(cli('session','start','--agent','codex','--model','gpt-6',
                              '--summary','Lowe’s 浴室柜买家页采集'),'cli_session_id')
         cli('store','open','--id',STORE,'--expected-name',NAME,'--session',session,
@@ -76,8 +97,13 @@ def collect(job, pages):
         args = ('--store-id',STORE,'--session',session)
         target = None
         url = CATEGORY
-        for page in range(1,pages+1):
+        page = 0
+        visited = set()
+        while len(seen)<quantity:
+            page += 1
             if paused(job): return
+            if daily and str(datetime.now().date())!=day:
+                raise ValueError('已跨日，停止本次采集')
             dest = ('--target-id',target) if target else ('--new-page',)
             # Reusing a tab can succeed with no JSON output. Verify the offset in the DOM below.
             visit = cli('page','visit',*args,*dest,'--url',url,'--wait-until','domcontentloaded',
@@ -90,17 +116,28 @@ def collect(job, pages):
                 result = nested(cli('page','exec',*args,'--target-id',target,'--base64',SCRIPT),'result')
                 if result.get('error'): raise ValueError(result['error'])
                 if result.get('offset') != (page-1)*24: raise ValueError('分页位置不符，停止以免重复')
-                if len(result['rows'])>=24 and (page==pages or result.get('next')): break
+                fresh = {r['id'] for r in result['rows']} - seen
+                if len(seen)+len(fresh)>=quantity or (len(result['rows'])>=24 and result.get('next')): break
             rows = result['rows']
             if not rows: raise ValueError('未读到商品，请检查买家页是否加载完成')
-            save(job,page,rows)
-            if len(rows)<24 or (page<pages and not result.get('next')):
-                state(job,'不完整','未确认完整分页，已保存本页可见商品')
+            fingerprint = frozenset(r['id'] for r in rows)
+            if fingerprint in visited:
+                raise ValueError('分页重复，已保留已采商品')
+            visited.add(fingerprint)
+            if paused(job): return
+            if daily and str(datetime.now().date())!=day:
+                raise ValueError('已跨日，停止本次采集')
+            unique = {r['id']:r for r in rows if r['id'] not in seen}
+            batch = list(unique.values())[:quantity-len(seen)]
+            save(job,page,batch)
+            seen.update(r['id'] for r in batch)
+            if len(seen)>=quantity: break
+            if not result.get('next'):
+                state(job,'不完整',f'没有可确认的下一页，已达 {len(seen)}/{quantity}')
                 return
-            if page < pages:
-                url = result['next']
-                if url.split('?')[0]!=CATEGORY or parse_qs(urlsplit(url).query).get('offset')!=[str(page*24)]:
-                    raise ValueError('下一页超出浴室柜类目，已停止')
+            url = result['next']
+            if url.split('?')[0]!=CATEGORY or parse_qs(urlsplit(url).query).get('offset')!=[str(page*24)]:
+                raise ValueError('下一页超出浴室柜类目，已停止')
         state(job,'完成','')
     except Exception as exc:
         state(job,'中断',str(exc)[:280] if isinstance(exc,ValueError) else '紫鸟请求失败，请检查客户端和买家页面')
@@ -115,22 +152,23 @@ def collect(job, pages):
 
 
 class Run(BaseModel):
-    pages: int = Field(ge=1,le=50)
+    quantity: int = Field(ge=1,le=100000)
+    daily: bool = False
 
 
 class Plan(Run):
     at: str = Field(pattern=r'^(?:[01]\d|2[0-3]):[0-5]\d$|^$')
 
 
-def start(pages, day=None):
+def start(quantity, daily=False, day=None):
     if not guard.acquire(False): raise HTTPException(409,'Lowe’s 已有采集任务')
     try:
         with database() as db:
             if day:
                 db.execute('UPDATE plan SET last=? WHERE id=1',(day,))
-            job = db.execute("INSERT INTO jobs(started,pages,state) VALUES(?,?,'采集中')",
-                             (datetime.now().isoformat(timespec='seconds'),pages)).lastrowid
-        threading.Thread(target=collect,args=(job,pages),daemon=True).start()
+            job = db.execute("INSERT INTO jobs(started,quantity,daily,state) VALUES(?,?,?,'采集中')",
+                             (datetime.now().isoformat(timespec='seconds'),quantity,daily)).lastrowid
+        threading.Thread(target=collect,args=(job,quantity,daily),daemon=True).start()
         return {'id':job}
     except Exception:
         guard.release()
@@ -142,7 +180,7 @@ def tick():
     with database() as db:
         plan = db.execute('SELECT * FROM plan').fetchone()
     if plan['at'] and now.strftime('%H:%M')>=plan['at'] and plan['last']!=str(now.date()):
-        try: start(plan['pages'],str(now.date()))
+        try: start(plan['quantity'],bool(plan['daily']),str(now.date()))
         except HTTPException as e:
             if e.status_code!=409: raise
 
@@ -166,7 +204,7 @@ app.add_middleware(CORSMiddleware,allow_origins=['http://127.0.0.1:5173','http:/
 
 @app.post('/jobs')
 def launch(req:Run):
-    return start(req.pages)
+    return start(req.quantity,req.daily)
 
 
 @app.post('/jobs/{job}/pause')
@@ -179,7 +217,7 @@ def pause(job:int):
 @app.put('/plan')
 def plan(req:Plan):
     with database() as db:
-        db.execute('UPDATE plan SET at=?,pages=? WHERE id=1',(req.at,req.pages))
+        db.execute('UPDATE plan SET at=?,quantity=?,daily=? WHERE id=1',(req.at,req.quantity,req.daily))
 
 
 @app.put('/picks/{pid}')
@@ -194,6 +232,7 @@ def pick(pid:str, selected:bool):
 def status():
     with database() as db:
         return dict(plan=dict(db.execute('SELECT * FROM plan').fetchone()),
+                    today=len(today_ids(db,str(datetime.now().date()))),
                     jobs=[dict(r) for r in db.execute("""SELECT j.*,
                       (SELECT count(*) FROM observations WHERE job=j.id) AS count
                       FROM jobs j ORDER BY id DESC LIMIT 50""")],
