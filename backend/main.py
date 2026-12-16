@@ -69,7 +69,14 @@ def db():
  s=SessionLocal()
  try: yield s
  finally: s.close()
-app=FastAPI(title='选品上架系统 API',version='0.1.0')
+from contextlib import asynccontextmanager
+from backend import store_cleanup
+@asynccontextmanager
+async def lifespan(app):
+ store_cleanup.start()
+ yield
+
+app=FastAPI(title='选品上架系统 API',version='0.1.0',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 class ListingEdit(BaseModel): title:str; highlights:list[str]; copy:str; bullets:list[str]
 @app.get('/api/health')

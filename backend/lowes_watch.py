@@ -3,6 +3,7 @@ import base64
 import json
 import math
 import sqlite3
+from backend import store_cleanup
 from backend import lowes_selection as selection
 import threading
 import time
@@ -55,6 +56,7 @@ def init(db):
         CREATE TABLE IF NOT EXISTS watch_config(id INTEGER PRIMARY KEY, rules TEXT, last TEXT,
             queued INTEGER DEFAULT 0, running INTEGER DEFAULT 0, message TEXT DEFAULT '');
         UPDATE watch_config SET running=0,queued=1 WHERE running=1;
+        UPDATE watch_config SET running=0,queued=0 WHERE running=2;
     """)
     db.execute("INSERT OR IGNORE INTO watch_config(id,rules,last) VALUES(1,?,'')",(Rules().model_dump_json(),))
 
@@ -179,12 +181,14 @@ def run(database,guard):
             return
         session=nested(cli('session','start','--agent','codex','--model','gpt-6',
                            '--summary','Lowe’s 五日重点监测'),'cli_session_id')
+        store_cleanup.barrier()
         cli('store','open','--id',STORE,'--expected-name',NAME,'--session',session,
             '--request-timeout','90s',json_result=False)
+        store_cleanup.remember(STORE)
         args=('--store-id',STORE,'--session',session)
         for item in todo:
             with database() as db:
-                if day!=date.today() or not db.execute('SELECT running FROM watch_config').fetchone()[0]:
+                if day!=date.today() or db.execute('SELECT running FROM watch_config').fetchone()[0]!=1:
                     message='已停止'
                     break
                 db.execute('UPDATE watch_config SET message=?',(f'检查 {done+miss+1}/{len(todo)} · {item["id"]}',))

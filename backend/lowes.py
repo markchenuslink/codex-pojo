@@ -1,6 +1,7 @@
 """Lowe's buyer listings. No imports of the Home Depot app, DB or scheduler."""
 import asyncio
 import logging
+from backend import store_cleanup
 from backend import lowes_watch as watch
 import base64
 import json
@@ -136,8 +137,10 @@ def collect(job, quantity, daily=False, attempt=0):
             return
         session = nested(cli('session','start','--agent','codex','--model','gpt-6',
                              '--summary','Lowe’s 浴室柜买家页采集'),'cli_session_id')
+        store_cleanup.barrier()
         cli('store','open','--id',STORE,'--expected-name',NAME,'--session',session,
             '--request-timeout','90s',json_result=False)
+        store_cleanup.remember(STORE)
         args = ('--store-id',STORE,'--session',session)
         target = None
         page = max(0,task['done']-1)
@@ -239,6 +242,7 @@ def tick():
 @asynccontextmanager
 async def lifespan(app):
     init()
+    store_cleanup.start()
     async def scheduler():
         while True:
             await asyncio.sleep(15)
@@ -380,7 +384,7 @@ def run_watch():
 @app.post('/watch/stop')
 def stop_watch():
     with database() as db:
-        db.execute("UPDATE watch_config SET queued=0,running=0,message='已请求停止'")
+        db.execute("UPDATE watch_config SET queued=0,running=CASE WHEN running=1 THEN 2 ELSE running END,message='已请求停止'")
 
 
 @app.get('/items')

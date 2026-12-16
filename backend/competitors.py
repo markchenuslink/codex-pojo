@@ -2,6 +2,7 @@
 import base64
 import json
 import logging
+from backend import store_cleanup
 import os
 import re
 import shutil
@@ -974,8 +975,11 @@ def run_category(capture_id, category):
                                  '--summary', 'Home Depot 浴室柜类目采集'), 'cli_session_id')
             row.session_id = session; db.commit()
             store = row.store_id
+            store_cleanup.barrier()
             cli('store', 'open', '--id', store, '--expected-name', 'Homedepot-D28(+D59)-IDM',
                 '--session', session, '--request-timeout', '90s', timeout=100)
+            if checkpoint.get('focus') or checkpoint.get('monitor') or checkpoint.get('daily_target'):
+                store_cleanup.remember(store)
             target = CaptureTab(row)
             if checkpoint.get('focus'):
                 focus.collect(db,row,checkpoint,items,store,session,target)
