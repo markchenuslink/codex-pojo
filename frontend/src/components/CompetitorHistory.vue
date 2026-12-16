@@ -22,7 +22,7 @@ function date(value: string) { return new Date(value).toLocaleString() }
 <template>
   <p v-if="!hasPoints">暂无历史记录。</p>
   <template v-else>
-    <p>每个点对应一次采集；缺失值不连线。不同来源或未完成任务的结果需谨慎比较。</p>
+    <p>每天保留最后一次观测，与前一自然日比较。缺测不连线。不同来源或未完成任务的结果需谨慎比较。</p>
     <div v-for="metric in metrics" :key="metric.key" class="history-chart">
       <strong>{{ metric.label }}</strong>
       <svg viewBox="0 0 600 135" role="img" :aria-label="metric.label + '变化曲线'">
@@ -33,6 +33,6 @@ function date(value: string) { return new Date(value).toLocaleString() }
         </template>
       </svg>
     </div>
-    <el-table :data="points" size="small" max-height="320"><el-table-column label="采集时间" min-width="170"><template #default="s">{{ date(s.row.captured_at) }}</template></el-table-column><el-table-column prop="status" label="状态" width="90"/><el-table-column prop="source" label="来源" min-width="150" show-overflow-tooltip/><el-table-column label="价格 / 变化" min-width="145"><template #default="s">{{ s.row.price ?? '—' }} / {{ delta(s.$index, 'price') }}</template></el-table-column><el-table-column label="评分 / 变化" min-width="145"><template #default="s">{{ s.row.rating ?? '—' }} / {{ delta(s.$index, 'rating') }}</template></el-table-column><el-table-column label="评论数 / 变化" min-width="145"><template #default="s">{{ s.row.reviews ?? '—' }} / {{ delta(s.$index, 'reviews') }}</template></el-table-column></el-table>
+    <el-table :data="points" size="small" max-height="320"><el-table-column label="采集时间" min-width="170"><template #default="s">{{ s.row.captured_at ? date(s.row.captured_at) : s.row.day }}</template></el-table-column><el-table-column prop="status" label="状态" width="90"/><el-table-column prop="source" label="来源" min-width="150" show-overflow-tooltip/><el-table-column label="价格 / 变化" min-width="145"><template #default="s">{{ s.row.price ?? '—' }} / {{ delta(s.$index, 'price') }}</template></el-table-column><el-table-column label="评分 / 变化" min-width="145"><template #default="s">{{ s.row.rating ?? '—' }} / {{ delta(s.$index, 'rating') }}</template></el-table-column><el-table-column label="评论数 / 变化" min-width="145"><template #default="s">{{ s.row.reviews ?? '—' }} / {{ delta(s.$index, 'reviews') }}</template></el-table-column></el-table>
   </template>
 </template>

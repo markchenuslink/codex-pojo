@@ -5,3 +5,4 @@ frontend/dist/
 *.db
 .env
 webdriver-pilot.json
+.competitor-capture.lock

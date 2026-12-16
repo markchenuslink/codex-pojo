@@ -1,24 +1,64 @@
 """Home Depot pilot collection from an already opened Ziniao page."""
 import base64
 import json
+import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qsl
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import Integer, String, Text, select, inspect, text
+from sqlalchemy import Integer, String, Text, UniqueConstraint, select, inspect, text, delete
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Mapped, mapped_column
 
-from backend.main import Base, SessionLocal, engine, Product
+from backend.main import Base, SessionLocal, engine, Product, ROOT
 
 router = APIRouter(prefix='/api/competitors', tags=['竞品采集'])
-lock = threading.Lock()
+class ProcessLock:
+    """An OS-held lock: released automatically if the owning process exits."""
+    def __init__(self):
+        self.local = threading.Lock()
+        self.file = None
+
+    def acquire(self, blocking=False):
+        if not self.local.acquire(blocking=blocking): return False
+        try:
+            self.file = open(ROOT / '.competitor-capture.lock', 'a+b')
+            self.file.seek(0)
+            if os.name == 'nt':
+                import msvcrt
+                if os.path.getsize(self.file.name) == 0:
+                    self.file.write(b'0'); self.file.flush()
+                self.file.seek(0)
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            if self.file: self.file.close(); self.file = None
+            self.local.release()
+            return False
+
+    def release(self):
+        if self.file:
+            if os.name == 'nt':
+                import msvcrt
+                self.file.seek(0); msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+            self.file.close(); self.file = None
+        self.local.release()
+
+lock = ProcessLock()
 
 class Capture(Base):
     __tablename__ = 'competitor_captures'
@@ -34,6 +74,40 @@ class Capture(Base):
     giga_category: Mapped[str] = mapped_column(String, default='')
     checkpoint: Mapped[str] = mapped_column(Text, default='')
 
+class CaptureProduct(Base):
+    __tablename__ = 'competitor_capture_products'
+    __table_args__ = (UniqueConstraint('capture_id', 'product_id'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    capture_id: Mapped[int] = mapped_column(Integer, index=True)
+    product_id: Mapped[str] = mapped_column(String)
+    data: Mapped[str] = mapped_column(Text)
+
+class CapturePage(Base):
+    __tablename__ = 'competitor_capture_pages'
+    __table_args__ = (UniqueConstraint('capture_id', 'branch', 'url'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    capture_id: Mapped[int] = mapped_column(Integer, index=True)
+    branch: Mapped[str] = mapped_column(String)
+    url: Mapped[str] = mapped_column(Text)
+    start: Mapped[int] = mapped_column(Integer)
+    end: Mapped[int] = mapped_column(Integer)
+    total: Mapped[int] = mapped_column(Integer)
+    product_ids: Mapped[str] = mapped_column(Text)
+
+def save_page(db, capture_id, branch, url, start, end, total, records):
+    """Write page evidence and products in the caller's checkpoint transaction."""
+    for item in records:
+        values = dict(capture_id=capture_id, product_id=str(item['product_id']),
+                      data=json.dumps(item, ensure_ascii=False))
+        statement = sqlite_insert(CaptureProduct).values(**values)
+        db.execute(statement.on_conflict_do_update(index_elements=['capture_id', 'product_id'],
+                                                   set_={'data': statement.excluded.data}))
+    values = dict(capture_id=capture_id, branch=branch, url=url, start=start, end=end,
+                  total=total, product_ids=json.dumps([x['product_id'] for x in records]))
+    statement = sqlite_insert(CapturePage).values(**values)
+    db.execute(statement.on_conflict_do_update(index_elements=['capture_id', 'branch', 'url'],
+        set_={key: getattr(statement.excluded, key) for key in ('start', 'end', 'total', 'product_ids')}))
+
 class CollectionSchedule(Base):
     __tablename__ = 'competitor_schedules'
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -45,18 +119,17 @@ class CollectionSchedule(Base):
     last_message: Mapped[str] = mapped_column(Text, default='')
     giga_category: Mapped[str] = mapped_column(String, default='')
 
+    daily_target: Mapped[int] = mapped_column(Integer, default=0, server_default='0')
+
 Base.metadata.create_all(engine)
 with engine.begin() as conn:
+    if 'daily_target' not in {c['name'] for c in inspect(conn).get_columns('competitor_schedules')}:
+        conn.execute(text("ALTER TABLE competitor_schedules ADD COLUMN daily_target INTEGER NOT NULL DEFAULT 0"))
     for table in ('competitor_captures', 'competitor_schedules'):
         if 'giga_category' not in {c['name'] for c in inspect(conn).get_columns(table)}:
             conn.execute(text(f"ALTER TABLE {table} ADD COLUMN giga_category VARCHAR NOT NULL DEFAULT ''"))
     if 'checkpoint' not in {c['name'] for c in inspect(conn).get_columns('competitor_captures')}:
         conn.execute(text("ALTER TABLE competitor_captures ADD COLUMN checkpoint TEXT NOT NULL DEFAULT ''"))
-with SessionLocal() as db:
-    for interrupted in db.scalars(select(Capture).where(Capture.status == '运行中')).all():
-        interrupted.status = '不完整'
-        interrupted.error = '后端重启导致任务中断，已保留已采集数据，请重新启动采集'
-    db.commit()
 
 class CaptureRequest(BaseModel):
     store_id: str = Field(min_length=1, max_length=100)
@@ -80,9 +153,10 @@ SCRIPT = r'''(() => {
    const title = card.querySelector('[data-testid="attribute-product-label"]')?.innerText.trim() || null;
    items.push({product_id:m[1], url:u.origin+u.pathname, title, brand:card.querySelector('[data-testid="attribute-brandname-inline"]')?.innerText.trim()||null, model:text.match(/Model#\s*([^\n]+)/)?.[1]||null, price:price ? Number((price[1]+'.'+price[2]).replace(/,/g,'')) : null, rating:rating ? Number(rating[1]) : null, reviews:rating ? Number(rating[2].replace(/,/g,'')) : null, sponsored:/\bSponsored\b/i.test(text), text:text.slice(0,3000), image_url:card.querySelector('[data-testid="product-image__wrapper"] img')?.src||null, position:Number(card.getAttribute('clickid')?.match(/ProductPod-_-([0-9]+)-_-/)?.[1])||items.length+1});
  }
- const range = document.body.innerText.match(/Viewing\s+([\d,]+)\s*[-–]\s*([\d,]+)\s+of\s+([\d,]+)/i);
+ const range = document.body.innerText.match(/Viewing\s+([\d,]+)\s*[-–—]\s*([\d,]+)\s+of\s+([\d,]+)/i);
  const next = document.querySelector('a[aria-label="Skip to Next Page"]');
- return {url:location.href,title:document.title,items, range:range ? range.slice(1).map(x=>Number(x.replace(/,/g,''))) : null, next:next?.href||null};
+ const filters = [...document.querySelectorAll('a[href*="/N-"]')].filter(a=>a.getClientRects().length && /width|price|brand|color|inch|in\.|\$/i.test(a.innerText+' '+a.pathname)).map(a=>a.origin+a.pathname+a.search);
+ return {url:location.href,title:document.title,items,filters, range:range ? range.slice(1).map(x=>Number(x.replace(/,/g,''))) : null, next:next?.href||null};
 })()'''
 
 CATEGORIES = {
@@ -92,6 +166,7 @@ CATEGORIES = {
 }
 
 class ScheduleRequest(BaseModel):
+    daily_target: int = Field(default=0, ge=0, le=100000)
     platform: str = 'homedepot'
     category: str
     start_at: str
@@ -113,18 +188,19 @@ def list_schedules():
     with SessionLocal() as db:
         rows = db.scalars(select(CollectionSchedule).order_by(CollectionSchedule.id.desc())).all()
         return [{'id': r.id, 'platform': r.platform, 'category': r.category, 'giga_category': r.giga_category, 'next_run': r.next_run,
-                 'remaining_days': r.remaining_days, 'enabled': bool(r.enabled), 'last_message': r.last_message} for r in rows]
+                 'daily_target': r.daily_target, 'remaining_days': r.remaining_days, 'enabled': bool(r.enabled), 'last_message': r.last_message} for r in rows]
 
 @router.post('/schedules')
 def create_schedule(req: ScheduleRequest):
+    if req.daily_target and req.category != 'bathroom-vanities': raise HTTPException(400,'该类目暂不支持每日目标')
     if req.platform != 'homedepot' or req.category not in CATEGORIES: raise HTTPException(400, '不支持该平台或类目')
     validate_category_mapping(req.category, req.giga_category)
-    try: start = datetime.fromisoformat(req.start_at)
+    try: start = datetime.now() if req.start_at == 'now' else datetime.fromisoformat(req.start_at)
     except ValueError: raise HTTPException(400, '开始时间格式无效')
     if start.tzinfo is not None: raise HTTPException(400, '请使用本机时间')
-    if start <= datetime.now(): raise HTTPException(400, '开始时间必须晚于当前时间')
+    if req.start_at != 'now' and start <= datetime.now(): raise HTTPException(400, '开始时间必须晚于当前时间')
     with SessionLocal() as db:
-        row = CollectionSchedule(platform=req.platform, category=req.category, giga_category=req.giga_category, next_run=start.isoformat(timespec='seconds'), remaining_days=req.days, enabled=1, last_message='等待执行')
+        row = CollectionSchedule(platform=req.platform, category=req.category, giga_category=req.giga_category, next_run=start.isoformat(timespec='seconds'), remaining_days=req.days, daily_target=req.daily_target, enabled=2 if req.daily_target else 1, last_message='等待执行')
         db.add(row); db.commit(); db.refresh(row); return {'id': row.id}
 
 @router.post('/schedules/{schedule_id}/stop')
@@ -138,7 +214,8 @@ def stop_schedule(schedule_id: int):
 def schedule_tick():
     with SessionLocal() as db:
         now = datetime.now()
-        rows = db.scalars(select(CollectionSchedule).where(CollectionSchedule.enabled == 1).order_by(CollectionSchedule.next_run)).all()
+        # Value 2 keeps quota jobs out of legacy schedulers sharing this database.
+        rows = db.scalars(select(CollectionSchedule).where(CollectionSchedule.enabled.in_((1,2))).order_by(CollectionSchedule.next_run)).all()
         for row in rows:
             due = datetime.fromisoformat(row.next_run)
             if due > now: continue
@@ -154,9 +231,12 @@ def schedule_tick():
             try:
                 if not row.giga_category:
                     row.enabled = 0; row.last_message = '旧计划未关联 GIGA 类目，请重新创建'; db.commit(); continue
-                result = create_category_run(CategoryRequest(category=row.category, giga_category=row.giga_category))
+                result = create_category_run(CategoryRequest(category=row.category, giga_category=row.giga_category, daily_target=row.daily_target))
             except HTTPException as exc:
-                if exc.status_code == 409: continue
+                if exc.status_code == 409:
+                    row.last_message = '等待当前采集结束后自动执行'
+                    db.commit()
+                    continue
                 row.last_message = str(exc.detail); db.commit(); continue
             row.remaining_days -= 1
             row.next_run = (due + timedelta(days=1)).isoformat(timespec='seconds')
@@ -166,9 +246,37 @@ def schedule_tick():
 
 def schedule_loop():
     while True:
-        try: schedule_tick()
-        except Exception: pass
+        for task in (recover_interrupted,focus.tick,schedule_tick):
+            try:
+                task()
+            except Exception as exc:
+                logging.warning('采集调度 %s 异常 (%s)', task.__name__,type(exc).__name__)
         time.sleep(20)
+
+def recover_interrupted():
+    # The operating system lock proves no other local process owns the browser.
+    if not lock.acquire(blocking=False): return
+    started = False
+    try:
+        with SessionLocal() as db:
+            row = db.scalars(select(Capture).where(Capture.status.in_(['运行中', '暂停中'])).order_by(Capture.id)).first()
+            if not row: return
+            if row.status == '暂停中':
+                row.status = '已暂停'; row.error = '任务已暂停，可从已完成页面继续'; db.commit(); return
+            try:
+                checkpoint = json.loads(row.checkpoint)
+                category = checkpoint['category']
+                if category not in CATEGORIES: raise ValueError('无效类目')
+                if not checkpoint.get('url'):
+                    row.status = '不完整' if checkpoint.get('count_mismatch') else '完成'
+                    row.error = '已恢复最后一页的提交结果；网站列表可能变化，不能保证严格快照'; db.commit(); return
+            except (ValueError, KeyError, TypeError):
+                row.status = '失败'; row.error = '任务中断且没有可用断点，请重新采集'; db.commit(); return
+            row.error = '后端恢复中，正在从已完成页面继续'; db.commit()
+            threading.Thread(target=run_category, args=(row.id, category), daemon=True).start()
+            started = True
+    finally:
+        if not started: lock.release()
 
 def cli_command():
     cli = shutil.which('ziniao-cli.cmd') if os.name == 'nt' else shutil.which('ziniao-cli')
@@ -179,20 +287,41 @@ def cli_command():
     if not node or not entry.is_file(): raise ValueError('无法找到紫鸟 CLI 的 Node 入口')
     return [node, str(entry)]
 
+class ClientUnavailable(ValueError):
+    """The local client could not be reached or diagnosed."""
+
+
+class ClientAccessRequired(ValueError):
+    """The client explicitly reported a login, key or binding problem."""
+
+
 def client_status():
-    proc = subprocess.run(cli_command() + ['doctor'], capture_output=True, text=True,
-                          encoding='utf-8', errors='replace', timeout=35)
-    output = proc.stdout + proc.stderr
-    if '紫鸟客户端未启动或本地服务未就绪' in output:
-        return {'state': 'not_running', 'message': '紫鸟客户端未启动或本地服务未就绪'}
+    try:
+        proc = subprocess.run(cli_command() + ['doctor'], capture_output=True, text=True,
+                              encoding='utf-8', errors='replace', timeout=35)
+    except subprocess.TimeoutExpired:
+        return {'state':'unavailable','message':'紫鸟本机连接检查超时'}
+    output = re.sub(r'\x1b\[[0-9;]*m', '', (proc.stdout or '')+'\n'+(proc.stderr or ''))
+    if re.search(r'API Key\s*(?:无效|已失效|未配置|已过期)|INVALID_API_KEY|API_KEY_INVALID',output,re.I):
+        return {'state':'auth_required','message':'紫鸟明确报告 API Key 无效或未配置'}
+    if re.search(r'终端(?:尚未绑定|未绑定|已解绑)|TERMINAL_NOT_BOUND',output,re.I):
+        return {'state':'auth_required','message':'紫鸟明确报告终端未绑定'}
     if '客户端已启动，但尚未登录' in output or 'CLIENT_LOGGED_OUT' in output:
-        return {'state': 'login_required', 'message': '请在紫鸟客户端选择企业登录并完成验证'}
-    if '客户端登录用户:' in output and 'ZClaw Bridge 连通正常' in output and 'API Key 有效' in output:
-        return {'state': 'ready', 'message': '紫鸟客户端已登录，连接正常'}
-    return {'state': 'error', 'message': '紫鸟认证、终端绑定或连接检查未通过，请运行 ziniao-cli doctor 查看详情'}
+        return {'state':'login_required','message':'请在紫鸟客户端选择企业登录并完成验证'}
+    if '紫鸟客户端未启动或本地服务未就绪' in output:
+        return {'state':'not_running','message':'紫鸟客户端未启动或本地服务未就绪'}
+    checks = {'账号':r'客户端登录用户\s*[:：]', '本地连接':r'ZClaw Bridge\s*连通正常', '密钥':r'API Key\s*有效'}
+    missing = [name for name,pattern in checks.items() if not re.search(pattern,output,re.I)]
+    if not missing:
+        return {'state':'ready','message':'紫鸟客户端已登录，连接正常'}
+    return {'state':'unavailable','message':'紫鸟检查未确认以下项目：'+'、'.join(missing)}
+
 
 def ensure_client():
-    status = client_status()
+    for attempt in range(3):
+        status = client_status()
+        if status['state'] != 'unavailable': break
+        if attempt < 2: time.sleep((3,8)[attempt])
     if status['state'] == 'not_running':
         executable = shutil.which('ziniao.exe' if os.name == 'nt' else 'ziniao')
         if not executable: raise ValueError('未找到紫鸟启动命令，请先手动启动客户端')
@@ -203,31 +332,78 @@ def ensure_client():
         for _ in range(6):
             time.sleep(3); status = client_status()
             if status['state'] != 'not_running': break
-    if status['state'] != 'ready': raise ValueError(status['message'])
+    if status['state'] in ('login_required','auth_required'):
+        raise ClientAccessRequired(status['message'])
+    if status['state'] != 'ready': raise ClientUnavailable(status['message'])
 
 @router.get('/client-status')
 def get_client_status():
     try: return client_status()
     except (OSError, subprocess.SubprocessError, ValueError): return {'state': 'error', 'message': '无法检查紫鸟客户端，请检查 CLI 安装'}
 
+def access_blocked(message):
+    return bool(re.search(
+        r'(?<![a-z0-9])(?:401|403|429)(?![a-z0-9])|captcha|access.?denied|permission|unauth|forbidden|'
+        r'auth.?failed|invalid.?key|api.?key|login|logged.?out|verify.?you|challenge|rate.?limit|'
+        r'验证|拒绝|权限|登录|认证|限流|绑定|不匹配|策略禁止', message, re.I))
+
+
+def cli_payload(output):
+    start = output.find('{')
+    if start >= 0:
+        try:
+            value, _ = json.JSONDecoder().raw_decode(output[start:])
+            if isinstance(value,dict): return value
+        except ValueError:
+            pass
+    return {}
+
+
+class ZiniaoFailure(ValueError):
+    def __init__(self, command, payload, fallback):
+        error = payload.get('error') or {}
+        if not isinstance(error,dict): error = {'message':str(error)}
+        meta = payload.get('meta') or {}
+        self.request_id = str(meta.get('request_id',''))[:64] if isinstance(meta,dict) else ''
+        code = error.get('type') or error.get('code') or payload.get('code') or ''
+        detail = error.get('detail')
+        detail = detail if isinstance(detail,dict) else {}
+        message = (error.get('message') or detail.get('message') or payload.get('message')
+                   or (fallback if not payload else '') or '命令未成功，未返回错误说明')
+        # Never interpret random digits in a session/request ID as an HTTP status.
+        diagnostic = f'{code} {message} {json.dumps(error,ensure_ascii=False)}'
+        self.retryable = command[0] in ('page','store') and not access_blocked(diagnostic) and not re.search(
+            r'invalid.argument|unknown.flag|unsupported|not.supported|not.allowed|store_selection_required|'
+            r'不可用的参数|不支持|未授权|找不到店铺|店铺名称',diagnostic,re.I)
+        clean = re.sub(r'https?://\S+|\b(?:zas_|sk-)[\w-]+','[省略]',str(message))
+        clean = re.sub(r'(?i)(?:bearer\s+|(?:api[_-]?key|token|password|cookie|authorization)\s*[:=]\s*)\S+','[已隐藏]',clean)
+        if clean.lstrip().startswith(('{','[')): clean = '紫鸟返回格式异常'
+        super().__init__(f"紫鸟 {' '.join(command)} {code} · {' '.join(clean.split())[:240]}")
+
+
 def cli(*args, json_result=True, timeout=100):
-    # Only repeat explicitly rejected read-only operations; never replay an uncertain store open or navigation.
-    safe = args[:2] in (('session', 'start'), ('page', 'list'), ('page', 'exec'), ('page', 'wait-element'), ('page', 'scroll')) or (args[:2] == ('page', 'visit') and '--new-page' not in args)
+    command = args[:2]
+    safe = command in (('session','start'),('page','list'),('page','exec'),('page','wait-element'),('page','scroll')) or (command == ('page','visit') and '--new-page' not in args)
     for attempt in range(4):
-        proc = subprocess.run(cli_command() + list(args), capture_output=True, text=True,
-                              encoding='utf-8', errors='replace', timeout=timeout)
-        output = proc.stdout or proc.stderr or '紫鸟命令失败'
-        dependency_failed = 'session_dependency_unavailable' in output
-        if dependency_failed and safe and attempt < 3:
-            time.sleep((2, 5, 10)[attempt]); continue
-        break
-    if proc.returncode or dependency_failed: raise ValueError(output[:2000])
-    if not json_result: return None
-    start = proc.stdout.find('{')
-    if start < 0: raise ValueError('紫鸟 CLI 未返回 JSON：' + proc.stdout[:500])
-    payload = json.loads(proc.stdout[start:])
-    if payload.get('ok') is False: raise ValueError(json.dumps(payload.get('error'), ensure_ascii=False))
-    return payload
+        try:
+            proc = subprocess.run(cli_command()+list(args),capture_output=True,text=True,
+                                  encoding='utf-8',errors='replace',timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise TimeoutError(f"紫鸟 {' '.join(command)} 等待 {timeout} 秒超时") from None
+        out, err = proc.stdout or '', proc.stderr or ''
+        payload = cli_payload(out)
+        failure = next((p for p in (payload,cli_payload(err)) if p.get('ok') is False or p.get('error')),None)
+        dependency = 'session_dependency_unavailable' in (out+err)
+        if dependency and safe and attempt < 3:
+            time.sleep((2,5,10)[attempt])
+            continue
+        if proc.returncode or dependency or failure is not None:
+            raise ZiniaoFailure(command,failure or payload,err or out or '紫鸟命令失败')
+        if not json_result: return None
+        if not payload:
+            raise ZiniaoFailure(command,{},'紫鸟未返回有效数据')
+        return payload
+
 
 def nested(payload, key):
     value = payload
@@ -237,9 +413,621 @@ def nested(payload, key):
         value = value.get('data', value.get('result', value.get('value')))
     raise ValueError('紫鸟返回缺少 ' + key)
 
+class CaptureTab:
+    """Allocate a separate buyer tab on the first navigation of each run."""
+    def __init__(self, row):
+        self.row = row
+        self.target = None
+
+    def visit(self, store, session, url):
+        args = ('--store-id',store,'--session',session)
+        def pages():
+            return nested(cli('page','list',*args),'pages')
+        if not self.target:
+            before = {p['targetId'] for p in pages()}
+            cli('page','visit',*args,'--new-page','--url',url,'--wait-until','domcontentloaded',
+                '--timeout','45000',json_result=False)
+            created = [p['targetId'] for p in pages() if p['targetId'] not in before
+                       and urlparse(p.get('url','')).hostname in ('www.homedepot.com','homedepot.com')]
+            if len(created) != 1: raise ValueError('无法唯一确认采集专用标签页，已停止')
+            self.target = self.row.target_id = created[0]
+        else:
+            cli('page','visit',*args,'--target-id',self.target,'--url',url,'--wait-until','domcontentloaded',
+                '--timeout','45000',json_result=False)
+        check_navigation(store, session, self.target, url)
+        return self.target
+
+
+NAVIGATION = r"""(() => ({
+  challenge:/verify you are human|captcha|验证您是真人/i.test(document.body?.innerText||'') ||
+    !!document.querySelector('iframe[src*="captcha"],iframe[src*="challenges.cloudflare.com"]'),
+  status:performance.getEntriesByType('navigation')[0]?.responseStatus,
+  url:location.href,
+  denied:/access denied|verify you are human|captcha|something went wrong/i.test(
+    document.title+' '+(document.body?.innerText||'').slice(0,500))
+}))()"""
+
+
+class RefreshablePage(ValueError):
+    pass
+
+
+def check_navigation(store, session, target, url):
+    result = nested(cli('page','exec','--store-id',store,'--session',session,'--target-id',target,
+                        '--base64',base64.b64encode(NAVIGATION.encode()).decode()),'result')
+    if not isinstance(result,dict) or not result.get('url'):
+        raise ValueError('无法确认页面状态，已停止')
+    code = result.get('status') or 0
+    if result.get('challenge'):
+        raise ValueError('Home Depot 真人验证，请在紫鸟完成验证后续采')
+    if code in (401,403,429) or result.get('denied'):
+        reason = (f'HTTP {code}' if code >= 400 else '') + (' 错误或验证页' if result.get('denied') else '')
+        error = RefreshablePage if code not in (401,429) else ValueError
+        raise error(f'Home Depot 返回 {reason}，已保留断点。请确认能正常浏览再续采。')
+    if code >= 400 and not (code in (404,410) and urlparse(url).path.startswith('/p/')):
+        raise ValueError(f'Home Depot 返回 HTTP {code}，已保留断点')
+    if url == VANITY_SEARCH and search_page(result['url']): return
+    actual, expected = urlparse(result['url']), urlparse(url)
+    if (actual.hostname not in ('www.homedepot.com','homedepot.com')
+        or actual.path.rstrip('/') != expected.path.rstrip('/')
+        or not set(parse_qsl(expected.query)).issubset(parse_qsl(actual.query))):
+        raise ValueError('页面跳转到首页或其他地址，已停止，未计入本页数据')
+
+
+def wait_listing(store, session, target, url):
+    try:
+        cli('page','wait-element','--store-id',store,'--session',session,'--target-id',target,
+            '--selector','[data-testid="product-pod"][clickid*="ProductListing"]',
+            '--timeout','30000',json_result=False)
+    except ValueError as exc:
+        if 'TIMEOUT' not in str(exc).upper(): raise
+        check_navigation(store,session,target,url)
+        raise ValueError('等待商品列表超时，未自动刷新。请检查页面后续采。') from exc
+
+
+# One browser round trip for the lazy-loaded list. No additional HTTP requests
+# here: only inspect the current DOM and move the viewport down the page.
+LISTING_BATCH = r"""(async () => {
+ const read = () => """ + SCRIPT + r""";
+ const navigation = () => """ + NAVIGATION + r""";
+ const url=location.href, items=new Map(), filters=new Set();
+ const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+ let range=null, next=null, stable=0, previous=-1, bottom=0;
+ const started=performance.now();
+ for(let step=0;step<22 && performance.now()-started<16000;step++){
+   const nav=navigation();
+   if(nav.denied || nav.status>=400 || location.href!==url) return {interrupted:true,nav};
+   const page=read();
+   if(range && page.range && (range[0]!==page.range[0] || range[1]!==page.range[1])){
+     items.clear(); next=null; stable=0; previous=-1;
+   }
+   range=page.range||range;
+   next=page.next||next;
+   for(const href of page.filters) filters.add(href);
+   for(const card of page.items){
+     const old=items.get(card.product_id);
+     if(old) for(const k of ['title','price','rating','reviews','image_url','model','brand'])
+       if(card[k]==null) card[k]=old[k];
+     items.set(card.product_id,card);
+   }
+   stable=previous===items.size ? stable+1 : 0;
+   previous=items.size;
+   const full=range && items.size>=range[1]-range[0]+1;
+   const atEnd=window.scrollY+window.innerHeight>=document.documentElement.scrollHeight-5;
+   bottom=atEnd ? bottom+1 : 0;
+   if(full && (next || range[1]>=range[2]) && stable>=2 && step>=4 &&
+      (atEnd || window.scrollY>=3600)) break;
+   if(bottom>=4 && stable>=3 && step>=7) break;
+   window.scrollBy({top:Math.max(480,Math.min(900,window.innerHeight*0.85)),behavior:'instant'});
+   await wait(atEnd?550:320);
+ }
+ return {url,range,next,filters:[...filters],items:[...items.values()].sort((a,b)=>a.position-b.position)};
+})()"""
+
+
+def read_listing(store, session, target, url):
+    target = target.visit(store,session,url)
+    wait_listing(store, session, target, url)
+    args = ('--store-id',store,'--session',session,'--target-id',target)
+    def execute(script):
+        encoded=base64.b64encode(script.encode('utf-8')).decode('ascii')
+        return nested(cli('page','exec',*args,'--timeout','25000','--base64',encoded),'result')
+    result = execute(LISTING_BATCH)
+    if not isinstance(result,dict): raise ListingProblem('页面批量读取未返回数据')
+    if result.get('interrupted'):
+        nav = result.get('nav') or {}
+        if nav.get('denied') or (nav.get('status') or 0)>=400:
+            raise ValueError(f"Home Depot 返回 HTTP {nav.get('status')} 错误或验证页，已停止")
+        raise ListingProblem('采集过程中页面地址变化，未写入本页')
+    bounds=result.get('range')
+    if not bounds or len(bounds)!=3: return result
+    # A short page can mean the browser stopped lazy loading. Read once more
+    # after a native scroll, without reloading or starting another session.
+    cards={str(x['product_id']):x for x in result.get('items',[])}
+    if len(cards)<bounds[1]-bounds[0]+1 or (bounds[1]<bounds[2] and not result.get('next')):
+        cli('page','scroll',*args,'--y','650',json_result=False)
+        time.sleep(0.6)
+        extra=execute(SCRIPT)
+        if not isinstance(extra,dict) or extra.get('url')!=result.get('url') or not extra.get('range') or extra['range'][:2]!=bounds[:2]:
+            check_navigation(store,session,target,url)
+            raise ListingProblem('补读时分页范围变化，未写入本页')
+        for item in extra.get('items',[]):
+            cards.setdefault(str(item['product_id']),item)
+        result['next']=extra.get('next') or result.get('next')
+    result['items']=sorted(cards.values(),key=lambda item:item['position'])
+    return result
+
+
 class CategoryRequest(BaseModel):
+    daily_target: int = Field(default=0, ge=0, le=100000)
     category: str
     giga_category: str = Field(min_length=1)
+    partition_url: str | None = None
+    details_only: bool = False
+
+
+def validate_partition_url(category, url):
+    if category not in ('with-tops', 'without-tops'):
+        raise ValueError('分区链接必须选择带台面或不带台面')
+    parsed, base = urlparse(url), urlparse(CATEGORIES[category][1])
+    prefix = base.path.rsplit('/N-', 1)[0]
+    if (parsed.scheme != 'https' or parsed.netloc.lower() not in ('homedepot.com', 'www.homedepot.com')
+        or not parsed.path.startswith(prefix + '/') or '/N-' not in parsed.path
+        or parsed.username or parsed.password or parsed.fragment):
+        raise ValueError('分区链接必须来自对应的 Home Depot 浴室柜类目')
+    if any(k.lower() == 'nao' for k, _ in parse_qsl(parsed.query)):
+        raise ValueError('请输入筛选结果第一页链接')
+    return url
+
+
+METRICS = ('price', 'reviews', 'rating')
+
+
+def observations(db, category):
+    query = select(Capture.id, Capture.created_at, Capture.status, Capture.data).where(
+        Capture.giga_category == category).order_by(Capture.id)
+    for cid, created, status, data in db.execute(query.execution_options(yield_per=1)):
+        for item in json.loads(data):
+            if not item.get('product_id'): continue
+            stamp = datetime.fromisoformat(item.get('captured_at') or created).astimezone()
+            yield str(item['product_id']), stamp, dict(item, capture_id=cid, captured_at=stamp.isoformat(),
+                                                      status=status, source=item.get('source_category', '列表'))
+
+
+def daily_pool(db, category, only=None):
+    pool = {}
+    for pid, stamp, item in observations(db, category):
+        if only and pid != only: continue
+        days = pool.setdefault(pid, {})
+        day = stamp.date()
+        if not only and days and day < max(days) - timedelta(days=1): continue
+        if day not in days or item['captured_at'] >= days[day]['captured_at']:
+            days[day] = item
+        if not only and len(days) > 2: del days[min(days)]
+    return pool
+
+
+def complete(item):
+    return all(item.get(k) is not None for k in METRICS)
+
+
+@router.get('/monitor')
+def monitor(page: int = 1, search: str = '', mode: str = 'all', sort: str = 'reviews', giga_category: str = 'Bathroom Vanities'):
+    today = datetime.now().date()
+    with SessionLocal() as db:
+        pool = daily_pool(db, giga_category)
+        last = latest_scan(db) if giga_category == 'Bathroom Vanities' else {}
+    rows = []
+    measured = fresh = 0
+    for pid, days in pool.items():
+        day = max(days)
+        item = days[day]
+        previous = days.get(today - timedelta(days=1), {})
+        current = days.get(today, {})
+        fresh += int(bool(current))
+        measured += int(complete(current))
+        delta = {k: round(current[k] - previous[k], 2) if current.get(k) is not None and previous.get(k) is not None else None for k in METRICS}
+        if mode == 'missing' and complete(current): continue
+        if mode == 'changed' and not any(delta.values()): continue
+        if search.strip().lower() not in ' '.join(str(item.get(k) or '') for k in ('product_id','title','brand','model')).lower(): continue
+        rows.append(dict(product_id=pid, day=str(day), delta=delta, **{k:item.get(k) for k in (*METRICS,'title','brand','url')}))
+    rows.sort(key=lambda r: (r['delta'].get(sort) is None, -(r['delta'].get(sort) or 0), r['day'], r['product_id']))
+    start = max(0, page-1)*25
+    return dict(capped=last.get('capped',[]), known=len(pool), fresh=fresh, measured=measured, total=len(rows), items=rows[start:start+25])
+
+
+DETAIL = r"""(() => {
+ const id = location.pathname.split('/').filter(Boolean).pop()
+ if (!['www.homedepot.com','homedepot.com'].includes(location.hostname) ||
+     /access denied|verify you are human|captcha|something went wrong/i.test(document.title+' '+document.body.innerText.slice(0,500))) return {blocked:true}
+ const num = v => v != null && String(v).trim() && Number.isFinite(Number(v)) ? Number(v) : null
+ for (const node of document.querySelectorAll('script[type="application/ld+json"]')) {
+   let obj
+   try { obj = JSON.parse(node.textContent) } catch { continue }
+   for (const p of [obj].flatMap(o => o?.['@graph'] || o).flat()) {
+     if (p?.['@type'] !== 'Product' || ![p.sku,p.productID,p.url?.split?.('?')[0].split('/').filter(Boolean).pop()].some(x=>String(x)===id)) continue
+     const offer = p.offers, a = p.aggregateRating
+     return {id, price:offer?.priceCurrency==='USD'?num(offer.price):null,
+       rating:num(a?.ratingValue), reviews:num(a?.reviewCount)}
+   }
+ }
+ return {id}
+})()"""
+
+
+def read_detail(store, session, target, item, *, refreshed=False):
+    url = item.get('url') or ''
+    parsed = urlparse(url)
+    pid = str(item['product_id'])
+    if (parsed.scheme != 'https' or parsed.netloc not in ('www.homedepot.com','homedepot.com')
+        or not parsed.path.startswith('/p/') or not pid.isdigit() or parsed.path.rstrip('/').split('/')[-1] != pid):
+        return None
+    target = target.target if refreshed else target.visit(store,session,url)
+    args = ('--store-id', store, '--session', session, '--target-id', target)
+    time.sleep(1)
+    result = nested(cli('page','exec',*args,'--base64',base64.b64encode(DETAIL.encode()).decode()),'result')
+    if not isinstance(result, dict) or result.get('blocked'): raise ValueError('详情页异常，请检查紫鸟页面后续采')
+    if result.get('id') != pid or not any(result.get(k) is not None for k in METRICS): return None
+    return {**{k:item.get(k) for k in ('product_id','url','brand','title','image_url','model')},
+            **{k:result.get(k) for k in METRICS}, 'source_category':'详情页', 'captured_at':datetime.now(timezone.utc).isoformat()}
+
+
+def branch_for(url):
+    for key in ('with-tops','without-tops'):
+        try:
+            validate_partition_url(key,url)
+            return key
+        except ValueError: pass
+
+
+def latest_scan(db):
+    checkpoints = db.scalars(select(Capture.checkpoint).where(
+        Capture.giga_category == 'Bathroom Vanities', Capture.checkpoint != ''
+    ).order_by(Capture.id.desc()))
+    for raw in checkpoints:
+        try: cp = json.loads(raw)
+        except ValueError: continue
+        if cp.get('monitor') and cp.get('queue'): return cp
+    return {}
+
+
+def run_monitor(db, row, cp, items, store, session, target):
+    pool = daily_pool(db, row.giga_category)
+    if 'queue' not in cp:
+        roots = [CATEGORIES[k][1] for k in ('with-tops','without-tops')]
+        saved = db.scalars(select(Capture.url).where(Capture.giga_category == row.giga_category).distinct())
+        cp.update(queue=[] if cp.get('details_only') else list(dict.fromkeys(roots+[u for u in saved if branch_for(u)]+latest_scan(db).get('queue',[]))),
+                  index=0, offset=0, pages=0, seen=[], capped=[], failed=0, attempted=0)
+    queue = cp['queue']
+    def commit(message):
+        row.error = message
+        row.data = json.dumps(list(items.values()), ensure_ascii=False)
+        row.checkpoint = json.dumps(cp)
+        db.commit()
+    while True:
+        db.refresh(row, ['status'])
+        if row.status == '暂停中':
+            row.status = '已暂停'
+            commit('已暂停，可继续采集')
+            return
+        if cp['index'] < len(queue):
+            root = queue[cp['index']]
+            branch = branch_for(root)
+            url = cp.get('next') or root
+            parsed = urlparse(url)
+            base = urlparse(root)
+            if (not branch or parsed.scheme != 'https' or parsed.netloc != base.netloc or parsed.path != base.path
+                or not set(parse_qsl(base.query)).issubset(parse_qsl(parsed.query))):
+                raise ValueError('分页地址偏离分区，已停止')
+            result = read_listing(store, session, target, url)
+            if not result or not result.get('range'): raise ValueError('无法识别列表，请检查紫鸟页面后续采')
+            start,end,total = result['range']
+            records = result['items']
+            if start != cp['offset']+1 or end < start or len(records)<end-start+1:
+                raise ValueError('分页范围或商品数异常，已保留断点')
+            if start == 1:
+                cp['ids'] = []
+                cp['total'] = total
+            cp['ids'].extend(str(x['product_id']) for x in records)
+            for item in records:
+                item.update(captured_at=datetime.now(timezone.utc).isoformat(), source_category=branch)
+                item['position'] += start-1
+                items[str(item['product_id'])] = item
+            save_page(db,row.id,branch,url,start,end,total,records)
+            cp['seen'].append(url)
+            cp['pages'] += 1
+            if start == 1 and total > end*PAGE_LIMIT:
+                for link in result.get('filters', []):
+                    if len(queue) >= 80: break
+                    if branch_for(link)==branch and link not in queue and urlparse(link).path != base.path:
+                        queue.append(link)
+            nxt = result.get('next')
+            if end < total and len(cp['seen']) < PAGE_LIMIT and nxt and nxt not in cp['seen']:
+                cp.update(next=nxt, offset=end)
+            else:
+                if end < total or len(set(cp['ids'])) != total or cp['total'] != total:
+                    cp['capped'].append(root)
+                cp.update(index=cp['index']+1, next=None, offset=0, seen=[])
+            commit(f"发现商品 · 已扫 {cp['index']}/{len(queue)} 分区 · {cp['pages']} 页 · 去重 {len(items)} 件")
+        else:
+            if 'pending' not in cp:
+                today = datetime.now().date()
+                cp['pending'] = [pid for pid,days in sorted(pool.items(),key=lambda pair:max(pair[1]))
+                                 if not complete(items.get(pid, days.get(today,{})))]
+                cp['pending'].extend(pid for pid,item in items.items() if pid not in pool and not complete(item))
+            if not cp['pending']: break
+            pid = cp['pending'][0]
+            days = pool.get(pid)
+            original = items.get(pid) or (days[max(days)] if days else None)
+            detail = read_detail(store,session,target,original) if original else None
+            if detail and datetime.fromisoformat(original['captured_at']).astimezone().date() == datetime.now().date():
+                for key in METRICS:
+                    if detail[key] is None: detail[key] = original.get(key)
+                detail['source_category'] = '当日记录 + 详情页'
+            if detail:
+                items[pid] = detail
+                save_page(db,row.id,'detail',detail['url'],1,1,1,[detail])
+            else:
+                cp['failed'] += 1
+            cp['attempted'] += 1
+            cp['pending'].pop(0)
+            commit(f"详情补采 · 已查 {cp['attempted']} · 待查 {len(cp['pending'])} · 未识别 {cp['failed']}")
+        time.sleep(10)
+    cp['url'] = None
+    cp['count_mismatch'] = bool(cp['capped'] or cp['failed'] or any(not complete(x) for x in items.values()))
+    row.status = '不完整' if cp['count_mismatch'] else '完成'
+    commit(f"{len(queue)} 分区 · {len(cp['capped'])} 覆盖未确认 · 补查 {cp['attempted']} 件 · 未识别 {cp['failed']} 件 · 去重 {len(items)} 件，非全站快照")
+
+
+
+
+HOME = 'https://www.homedepot.com/'
+PAGE_LIMIT = 29
+VANITY_SEARCH = HOME + 's/bathroom%20vanities'
+
+
+def search_page(url):
+    from urllib.parse import unquote
+    p = urlparse(url)
+    path = unquote(p.path).lower().rstrip('/')
+    return (p.scheme == 'https' and p.netloc in ('www.homedepot.com','homedepot.com')
+            and (path == '/s/bathroom vanities' or
+                 (path.startswith('/b/bath-bathroom-vanities') and '/n-' in path)))
+
+
+def quota_state(db, row, cp):
+    day = datetime.now().date()
+    if cp.setdefault('day',str(day)) != str(day):
+        stop_quota(db,row,cp,'已跨日，旧任务已结束，请使用当天计划','不完整')
+        return None
+    seen = {pid for pid, stamp, _ in observations(db,row.giga_category) if stamp.date() == day}
+    cp['daily_count'] = len(seen)
+    if len(seen) >= cp['daily_target']:
+        stop_quota(db,row,cp,'今日已达标','完成')
+        return None
+    return seen
+
+
+def stop_quota(db,row,cp,reason,status):
+    if status != '已暂停': cp['url'] = None
+    row.status = status
+    row.error = f"{reason} · 当日去重 {cp.get('daily_count',0)}/{cp['daily_target']} · 本任务新增 {cp.get('added',0)}"
+    row.checkpoint = json.dumps(cp)
+    db.commit()
+
+
+class ListingProblem(ValueError):
+    """A recoverable mismatch between the listing and its checkpoint."""
+
+
+def validate_batch_page(cp, result):
+    if not isinstance(result,dict) or not result.get('range'):
+        raise ListingProblem('未识别分页范围')
+    if result.get('url') and not search_page(result['url']):
+        raise ListingProblem('搜索页跳转到其他页面')
+    bounds = result['range']
+    if len(bounds) != 3 or not all(isinstance(n,int) for n in bounds):
+        raise ListingProblem('分页范围格式异常')
+    start,end,total = bounds
+    expected = cp['offset'] + 1
+    if start != expected or end < start or total < end:
+        raise ListingProblem(f'预期从 {expected} 开始，实际 {start}–{end}/{total}')
+    count = sum(1 for x in result.get('items',[]) if x.get('product_id'))
+    slots = end-start+1
+    if not count:
+        raise ListingProblem(f'{start}–{end} 未识别到商品')
+    # Repeated product cards and advertisements do not each yield a new ID.
+    # Retry sparse results, then keep real IDs without claiming full coverage.
+    if count < slots and (cp['retries'] == 0 or count*2 < slots):
+        raise ListingProblem(f'{start}–{end} 共 {slots} 个位置，仅识别 {count} 个 ID')
+    if count < slots:
+        cp.setdefault('partial_pages',[]).append([cp['batch'],cp['index'],start,end,count])
+    return start,end,total
+
+
+def confirm_store_connection(store,session):
+    try:
+        ensure_client()
+    except ClientUnavailable:
+        pages = nested(cli('page','list','--store-id',store,'--session',session),'pages')
+        if not isinstance(pages,list):
+            raise ClientUnavailable('紫鸟本机连接及店铺页面均无法确认')
+
+
+def reconnect_store(store,session,tab,restart=False):
+    if not restart: confirm_store_connection(store,session)
+    if restart:
+        cli('store','close','--id',store,'--session',session,timeout=100)
+        tab.target = None
+        time.sleep(3)
+    cli('store','open','--id',store,'--expected-name','Homedepot-D28(+D59)-IDM',
+        '--session',session,'--request-timeout','90s',timeout=100)
+    if tab.target:
+        pages = nested(cli('page','list','--store-id',store,'--session',session),'pages')
+        if not any(p['targetId']==tab.target for p in pages):
+            tab.target = None
+
+
+def temporary_failure(exc):
+    if isinstance(exc,ClientUnavailable): return True
+    if isinstance(exc,ClientAccessRequired): return False
+    if isinstance(exc, ZiniaoFailure): return exc.retryable
+    if isinstance(exc, ListingProblem): return True
+    if isinstance(exc, (TimeoutError,subprocess.TimeoutExpired)): return True
+    message = str(exc).lower()
+    if access_blocked(message): return False
+    if message.startswith(('紫鸟返回缺少','无法确认页面状态','页面跳转到首页')) or 'target_not_found' in message: return True
+    return any(k in message for k in ('timeout','超时','http 502','http 503','http 504','session_dependency_unavailable','connection reset'))
+
+
+def run_quota(db,row,cp,items,store,session,tab,seen):
+    if 'roots' not in cp:
+        roots = [VANITY_SEARCH, CATEGORIES['with-tops'][1], CATEGORIES['without-tops'][1]]
+        saved = db.scalars(select(Capture.url).where(Capture.giga_category==row.giga_category).distinct())
+        roots.extend(url for url in saved if branch_for(url))
+        roots.extend(url for url in latest_scan(db).get('queue',[]) if branch_for(url))
+        cp.update(roots=list(dict.fromkeys(roots)), index=0, url=VANITY_SEARCH, offset=0, pages=0,
+                  batch=1, batch_added=0, added=0, empty_batches=0, retries=0, page=0)
+    def progress(message):
+        if cp.get('pace'):
+            pace=cp['pace']
+            seconds=sum(p[0] for p in pace)
+            message+=f" · 近 {len(pace)} 页均 {seconds/len(pace):.0f} 秒 · 每分钟新增 {60*sum(p[1] for p in pace)/max(1,seconds):.1f}"
+        row.error = f"今日 {len(seen)}/{cp['daily_target']} · 第 {cp['batch']} 轮 · {cp['pages']} 页 · {message}"
+        row.checkpoint = json.dumps(cp)
+        db.commit()
+    def interrupted():
+        db.refresh(row, ['status'])
+        if row.status == '暂停中':
+            stop_quota(db,row,cp,'手动暂停','已暂停')
+            return True
+        if cp['day'] != str(datetime.now().date()):
+            stop_quota(db,row,cp,'已跨日，停止本次采集','不完整')
+            return True
+        return False
+    def delay(seconds):
+        for _ in range(seconds):
+            if interrupted(): return True
+            time.sleep(1)
+        return False
+    def event(action,exc=None):
+        entry = dict(time=datetime.now().strftime('%H:%M:%S'),page=cp['page']+1,action=action,
+                     reason=str(exc)[:320] if exc else '',request_id=getattr(exc,'request_id',''))
+        cp['events'] = (cp.get('events',[])+[entry])[-30:]
+    home_required = True
+    reconnect = None
+    page_started = time.monotonic()
+    while not interrupted():
+        url = cp['url']
+        root = cp['roots'][cp['index']]
+        if not search_page(url): raise ValueError('链接超出浴室柜搜索范围')
+        try:
+            if reconnect is not None:
+                restart, reconnect = reconnect, None
+                if restart:
+                    confirm_store_connection(store,session)
+                    if interrupted(): return
+                    cp['restarts'] = cp.get('restarts',0)+1
+                    event('开始重启店铺')
+                    progress('正在重启紫鸟店铺浏览器，保留当前页断点')
+                reconnect_store(store,session,tab,restart)
+                event('店铺已重启' if restart else '店铺已重连')
+            if home_required:
+                progress('正在从紫鸟首页进入搜索结果')
+                tab.visit(store,session,HOME)
+                if interrupted(): return
+                home_required = False
+            progress(f"入口 {cp['index']+1}/{len(cp['roots'])} · 第 {cp['page']+1}/{PAGE_LIMIT} 页 · 预期从 {cp['offset']+1} 开始")
+            result = read_listing(store,session,tab,url)
+            start,end,total = validate_batch_page(cp,result)
+        except (ValueError,TimeoutError,subprocess.TimeoutExpired) as exc:
+            if interrupted(): return
+            reason = str(exc)[:320] or '等待紫鸟超时'
+            event('读取或重连失败',exc)
+            cp['last_issue'] = reason
+            if url == VANITY_SEARCH and reason.startswith(('Home Depot 返回 HTTP 404，','未识别分页范围')):
+                cp.update(index=1,url=cp['roots'][1],retries=0)
+                progress('搜索入口没有可用分页，转入浴室柜分类')
+                home_required = True
+                if delay(10): return
+                continue
+            if not temporary_failure(exc) or cp['retries'] >= 3:
+                why = ('紫鸟账号或终端需处理' if isinstance(exc,ClientAccessRequired) else
+                       '本机连接重试已用尽' if isinstance(exc,ClientUnavailable) else
+                       '重试已用尽' if cp['retries'] >= 3 else
+                       '访问受限，未重启' if access_blocked(reason) else '无法自动恢复，未重启')
+                event(why)
+                stop_quota(db,row,cp,f"第 {cp['page']+1} 页 · {why} · {reason}",'已暂停')
+                return
+            cp['retries'] += 1
+            restart = cp['retries'] == 3
+            if restart and cp.get('restarts',0) >= 1:
+                stop_quota(db,row,cp,f"已重启过店铺，仍未恢复 · {reason}",'已暂停')
+                return
+            wait = (15,30,60)[cp['retries']-1]
+            action = '重启紫鸟店铺浏览器' if restart else '回首页重试'
+            progress(f"第 {cp['page']+1} 页 · {reason} · {wait} 秒后{action}")
+            if delay(wait): return
+            # A short listing is not evidence of a broken browser connection.
+            if isinstance(exc,ListingProblem) and cp['retries'] == 1:
+                event('复用采集标签页回首页重读')
+                reconnect = None
+            else:
+                reconnect = restart
+            home_required = True
+            continue
+        if interrupted(): return
+        new = []
+        stamp = datetime.now().astimezone()
+        if str(stamp.date()) != cp['day']:
+            stop_quota(db,row,cp,'已跨日，停止本次采集','不完整')
+            return
+        for item in result['items']:
+            pid = str(item.get('product_id') or '')
+            if not pid or pid in seen: continue
+            item.update(captured_at=stamp.isoformat(),source_category=branch_for(root) or '浴室柜搜索')
+            item['position'] += start-1
+            items[pid] = item
+            new.append(item)
+            seen.add(pid)
+            if len(seen) >= cp['daily_target']: break
+        now=time.monotonic()
+        cp['pace']=(cp.get('pace',[])+[[round(now-page_started,2),len(new)]])[-5:]
+        page_started=now
+        cp['daily_count'] = len(seen)
+        cp['added'] += len(new)
+        cp['batch_added'] += len(new)
+        if cp['retries']: event('本页恢复成功')
+        cp['pages'] += 1
+        cp['page'] += 1
+        cp['retries'] = 0
+        save_page(db,row.id,f"search-{cp['batch']}-{cp['index']}",url,start,end,total,new)
+        if new: row.data = json.dumps(list(items.values()),ensure_ascii=False)
+        if len(seen) >= cp['daily_target']:
+            stop_quota(db,row,cp,'今日已达标','完成')
+            return
+        nxt = result.get('next')
+        actual = urlparse(result.get('url') or url)
+        valid_next = (nxt and nxt != url and search_page(nxt) and urlparse(nxt).path == actual.path
+                      and set(parse_qsl(urlparse(root).query)).issubset(parse_qsl(urlparse(nxt).query)))
+        if valid_next and end<total and cp['page']<PAGE_LIMIT:
+            cp.update(url=nxt,offset=end)
+        else:
+            cp['index'] += 1
+            if cp['index'] == len(cp['roots']):
+                cp['empty_batches'] = 0 if cp['batch_added'] else cp['empty_batches']+1
+                if cp['empty_batches'] >= 2 or cp['batch'] >= 10:
+                    reason = '连续两轮没有新增' if cp['empty_batches'] >= 2 else '达到本次 10 轮上限'
+                    cp.update(index=0,page=0,offset=0,url=cp['roots'][0],batch=1,batch_added=0,empty_batches=0)
+                    stop_quota(db,row,cp,reason,'已暂停')
+                    return
+                cp.update(index=0,batch=cp['batch']+1,batch_added=0)
+                home_required = True
+            cp.update(url=cp['roots'][cp['index']],offset=0,page=0)
+        progress(f"本页新增 {len(new)} · 本任务新增 {cp['added']}")
+        if delay(10): return
+
+
 
 def run_category(capture_id, category):
     session = None
@@ -250,96 +1038,134 @@ def run_category(capture_id, category):
             items = {item['product_id']: item for item in json.loads(row.data) if item.get('product_id')}
             checkpoint = json.loads(row.checkpoint)
             if checkpoint['category'] != category: raise ValueError('任务断点与类目不匹配')
+            if checkpoint.get('daily_target'):
+                seen = quota_state(db,row,checkpoint)
+                if seen is None: return
+                checkpoint['retries'] = 0
             ensure_client()
-            session = nested(cli('session', 'start', '--agent', 'other', '--model', 'other',
+            session = nested(cli('session', 'start', '--agent', 'codex', '--model', 'gpt-6',
                                  '--summary', 'Home Depot 浴室柜类目采集'), 'cli_session_id')
             row.session_id = session; db.commit()
             store = row.store_id
             cli('store', 'open', '--id', store, '--expected-name', 'Homedepot-D28(+D59)-IDM',
                 '--session', session, '--request-timeout', '90s', timeout=100)
-            pages = nested(cli('page', 'list', '--store-id', store, '--session', session), 'pages')
-            buyer = [p for p in pages if urlparse(p.get('url', '')).hostname in ('homedepot.com','www.homedepot.com')]
-            if len(buyer) > 1: raise ValueError('存在多个 Home Depot 买家标签页，请保留一个后重试')
-            target = buyer[0]['targetId'] if buyer else None
-            if not target:
-                # Do not replace a seller tab when the client cannot open a new page.
-                cli('page', 'visit', '--store-id', store, '--session', session, '--new-page',
-                    '--url', CATEGORIES[category][1], '--wait-until', 'domcontentloaded', json_result=False)
-                pages = nested(cli('page', 'list', '--store-id', store, '--session', session), 'pages')
-                buyer = [p for p in pages if urlparse(p.get('url', '')).hostname in ('homedepot.com','www.homedepot.com')]
-                if len(buyer) != 1: raise ValueError('无法唯一定位新建的买家标签页')
-                target = buyer[0]['targetId']
-            row.target_id = target; db.commit()
+            target = CaptureTab(row)
+            if checkpoint.get('focus'):
+                focus.collect(db,row,checkpoint,items,store,session,target)
+                return
+            if checkpoint.get('daily_target'):
+                run_quota(db,row,checkpoint,items,store,session,target,seen)
+                return
+            if checkpoint.get('monitor'):
+                run_monitor(db,row,checkpoint,items,store,session,target)
+                return
             branches = ['with-tops', 'without-tops'] if category == 'bathroom-vanities' else [category]
             branch_index = checkpoint['branch_index']; branch = branches[branch_index]
+            partition_url = checkpoint.get('partition_url')
+            if partition_url: validate_partition_url(category, partition_url)
             branch_ids = set(checkpoint['branch_ids']); count_mismatch = checkpoint['count_mismatch']
             url = checkpoint['url']; visited = set(checkpoint['visited']); page_number = checkpoint['page_number']
             expected_start = checkpoint['expected_start']; initial_total = checkpoint['initial_total']
+            round_no = checkpoint.get('round_no', 1)
+            round_sets = checkpoint.get('round_sets', {})
+            prior_sets = checkpoint.get('prior_sets')
+            round_unstable = checkpoint.get('round_unstable', False)
+            round_full = checkpoint.get('round_full', expected_start == 1)
+            # A resumed offset can have shifted while the job was stopped. Compare
+            # the previous committed page before accepting any further results.
+            previous = db.scalars(select(CapturePage).where(
+                CapturePage.capture_id == capture_id, CapturePage.branch == branch,
+                CapturePage.end == expected_start - 1
+            ).order_by(CapturePage.id.desc())).first()
+            if previous and url and expected_start > 1:
+                parsed_previous = urlparse(previous.url)
+                if (parsed_previous.scheme != 'https' or parsed_previous.hostname not in ('homedepot.com', 'www.homedepot.com')
+                    or parsed_previous.path != urlparse(partition_url or CATEGORIES[branch][1]).path):
+                    raise ValueError('上一页地址不属于指定类目，无法安全续采')
+                check = read_listing(store, session, target, previous.url)
+                if (not isinstance(check, dict) or check.get('range') != [previous.start, previous.end, previous.total]
+                    or {str(x['product_id']) for x in check.get('items', [])} != set(json.loads(previous.product_ids))):
+                    url = previous.url
+                    visited.discard(url)
+                    expected_start = previous.start
+                    initial_total = None
+                    round_unstable = True
+                    round_full = False
+            paused = False
             while url:
+                db.refresh(row)
+                if row.status == '暂停中':
+                    row.status = '已暂停'; row.error = '任务已暂停，可从已完成页面继续'; db.commit()
+                    paused = True; break
+                current_url, current_branch = url, branch
                 parsed = urlparse(url)
-                if parsed.scheme != 'https' or parsed.hostname not in ('homedepot.com','www.homedepot.com') or parsed.path != urlparse(CATEGORIES[branch][1]).path:
+                if parsed.scheme != 'https' or parsed.hostname not in ('homedepot.com','www.homedepot.com') or parsed.path != urlparse(partition_url or CATEGORIES[branch][1]).path:
                     raise ValueError('分页链接超出指定类目，已停止')
+                if partition_url:
+                    initial_query = [(k, v) for k, v in parse_qsl(urlparse(partition_url).query) if k.lower() != 'nao']
+                    page_query = [(k, v) for k, v in parse_qsl(parsed.query) if k.lower() != 'nao']
+                    if any(pair not in page_query for pair in initial_query):
+                        raise ValueError('分页链接缺少分区筛选条件，已保留断点')
                 if url in visited: raise ValueError('分页链接重复，已停止')
                 visited.add(url)
-                cli('page', 'visit', '--store-id', store, '--session', session, '--target-id', target,
-                    '--url', url, '--wait-until', 'domcontentloaded', '--timeout', '45000', json_result=False)
-                cli('page', 'wait-element', '--store-id', store, '--session', session, '--target-id', target,
-                    '--selector', '[data-testid="product-pod"][clickid*="ProductListing"]', '--timeout', '30000', json_result=False)
-                encoded = base64.b64encode(SCRIPT.encode('utf-8')).decode('ascii')
-                page_items = {}; result = None; page_range = None; next_url = None
-                for step in range(13):
-                    if step:
-                        cli('page', 'scroll', '--store-id', store, '--session', session, '--target-id', target,
-                            '--y', '900', json_result=False)
-                        time.sleep(0.3)
-                    result = nested(cli('page', 'exec', '--store-id', store, '--session', session,
-                                        '--target-id', target, '--base64', encoded), 'result')
-                    if not isinstance(result, dict): continue
-                    page_range = result.get('range') or page_range
-                    next_url = result.get('next') or next_url
-                    for product in result.get('items', []): page_items[product['product_id']] = product
-                if isinstance(result, dict):
-                    result['items'] = sorted(page_items.values(), key=lambda item: item['position'])
-                    result['range'] = page_range; result['next'] = next_url
+                result = read_listing(store, session, target, url)
                 if not isinstance(result, dict) or not result.get('range'): raise ValueError('未找到分页范围，页面可能被拦截或结构已变化')
                 start, end, total = result['range']
                 if initial_total is None: initial_total = total
-                elif total != initial_total: raise ValueError(f'网站结果总数从 {initial_total} 变化到 {total}，无法确认快照完整性')
+                elif total != initial_total:
+                    round_unstable = True
+                    initial_total = total
                 if start != expected_start or end < start: raise ValueError(f'分页范围异常：{start}-{end}，预期从 {expected_start} 开始')
                 records = result.get('items', [])
                 if len(records) < end-start+1:
-                    for item in records:
-                        item['position'] += start-1
-                        item['captured_at'] = datetime.now(timezone.utc).isoformat()
-                        item['source_category'] = branch
-                        items.setdefault(item['product_id'], item)
-                    row.data = json.dumps(list(items.values()), ensure_ascii=False); db.commit()
-                    raise ValueError(f'第 {page_number+1} 页应有至少 {end-start+1} 条，实际识别 {len(records)} 条；已保存已读取商品，请检查紫鸟页面滚动能力')
+                    raise ValueError(f'第 {page_number+1} 页应有至少 {end-start+1} 条，实际识别 {len(records)} 条；本页未提交，请检查紫鸟页面滚动能力')
                 if len(records) != end-start+1: count_mismatch = True
                 for item in records:
                     item['position'] += start-1
                     item['captured_at'] = datetime.now(timezone.utc).isoformat()
                     item['source_category'] = branch
                     branch_ids.add(item['product_id'])
+                    round_sets.setdefault(current_branch, [])
+                    if str(item['product_id']) not in round_sets[current_branch]: round_sets[current_branch].append(str(item['product_id']))
                     items[item['product_id']] = item
                 page_number += 1; expected_start = end+1
-                row.url = CATEGORIES[category][1]; row.data = json.dumps(list(items.values()), ensure_ascii=False)
-                row.status = '运行中'; row.error = f'{CATEGORIES[branch][0]}：第 {page_number} 页，页面范围 {start}-{end} / {total}，去重 {len(items)} 条'
-                if end >= total:
-                    if len(branch_ids) != total: raise ValueError(f'网站显示 {total} 条，但该分支去重后仅 {len(branch_ids)} 条，可能有重复或遗漏')
+                row.url = partition_url or CATEGORIES[category][1]; row.data = json.dumps(list(items.values()), ensure_ascii=False)
+                row.error = f'第 {round_no}/3 轮；{CATEGORIES[branch][0]}：第 {page_number} 页，范围 {start}-{end} / {total}，累计 {len(items)} 条'
+                branch_pages = sum(urlparse(link).path == parsed.path for link in visited)
+                if end >= total or branch_pages >= PAGE_LIMIT:
+                    if end < total: round_unstable = True
+                    if len(round_sets.get(current_branch, [])) != total: round_unstable = True
                     branch_index += 1
                     if branch_index < len(branches):
                         branch = branches[branch_index]; url = CATEGORIES[branch][1]
                         expected_start = 1; initial_total = None; branch_ids = set()
-                    else: url = None
+                    else:
+                        current_sets = {k: sorted(v) for k, v in round_sets.items()}
+                        verified = bool(round_full and not round_unstable and prior_sets is not None and current_sets == prior_sets)
+                        if verified or round_no >= 3:
+                            url = None
+                        else:
+                            prior_sets = current_sets if round_full and not round_unstable else None
+                            round_no += 1; round_sets = {}; round_unstable = False; round_full = True
+                            branch_index = 0; branch = branches[0]; branch_ids = set()
+                            expected_start = 1; initial_total = None; visited = set()
+                            url = partition_url or CATEGORIES[branch][1]
                 else:
                     url = result.get('next')
                     if not url: raise ValueError(f'网站未提供下一页，已读取至 {end} / {total}，结果不完整')
-                row.checkpoint = json.dumps({'category': category, 'branch_index': branch_index, 'branch_ids': list(branch_ids), 'count_mismatch': count_mismatch, 'url': url, 'visited': list(visited), 'page_number': page_number, 'expected_start': expected_start, 'initial_total': initial_total})
+                save_page(db, capture_id, current_branch, current_url, start, end, total, records)
+                row.checkpoint = json.dumps({'category': category, 'branch_index': branch_index, 'branch_ids': list(branch_ids), 'count_mismatch': count_mismatch, 'url': url, 'visited': list(visited), 'page_number': page_number, 'expected_start': expected_start, 'initial_total': initial_total, 'round_no': round_no, 'round_sets': round_sets, 'prior_sets': prior_sets, 'round_unstable': round_unstable, 'round_full': round_full, 'partition_url': partition_url})
                 db.commit()
-                time.sleep(1)
-            row.status = '不完整' if count_mismatch else '完成'; row.error = f'完成 {page_number} 页，去重 {len(items)} 条' + ('；页面卡片数与分页口径不同，需核实完整性' if count_mismatch else '')
+                time.sleep(10)
+            if not paused:
+                row.status = '完成' if verified and not count_mismatch else '不完整'
+                row.error = f'完成 {round_no} 轮、{page_number} 页，累计 {len(items)} 条；' + ('两轮商品集合一致，动态网站仍非严格快照' if verified and not count_mismatch else '三轮内未确认稳定，仍可能遗漏')
         except Exception as exc:
+            # Discard every uncommitted change from the current page before recording
+            # the error. Products and the checkpoint must advance together.
+            db.rollback()
+            row = db.get(Capture, capture_id)
+            items = {item['product_id']: item for item in json.loads(row.data) if item.get('product_id')}
             row.status = '不完整' if items else '失败'; row.error = str(exc)[:2000]
         finally:
             if session:
@@ -349,14 +1175,21 @@ def run_category(capture_id, category):
 
 @router.post('/category-runs')
 def create_category_run(req: CategoryRequest):
+    if req.daily_target and (req.category != 'bathroom-vanities' or req.details_only): raise HTTPException(400,'每日目标仅适用于浴室柜批量搜索')
     if req.category not in CATEGORIES: raise HTTPException(400, '请选择有效的浴室柜子类目')
     validate_category_mapping(req.category, req.giga_category)
+    try: partition_url = validate_partition_url(req.category, req.partition_url) if req.partition_url else None
+    except ValueError as exc: raise HTTPException(400, str(exc))
     if not lock.acquire(blocking=False): raise HTTPException(409, '已有采集任务运行中')
     try:
         with SessionLocal() as db:
-            initial = {'category': req.category, 'branch_index': 0, 'branch_ids': [], 'count_mismatch': False, 'url': CATEGORIES['with-tops' if req.category == 'bathroom-vanities' else req.category][1], 'visited': [], 'page_number': 0, 'expected_start': 1, 'initial_total': None}
+            initial = {'category': req.category, 'branch_index': 0, 'branch_ids': [], 'count_mismatch': False, 'url': partition_url or CATEGORIES['with-tops' if req.category == 'bathroom-vanities' else req.category][1], 'partition_url': partition_url, 'visited': [], 'page_number': 0, 'expected_start': 1, 'initial_total': None}
+            if req.category == 'bathroom-vanities':
+                initial.update(monitor=True, details_only=req.details_only)
+                if req.daily_target and not req.details_only:
+                    initial.update(daily_target=req.daily_target, day=str(datetime.now().date()),url=VANITY_SEARCH)
             row = Capture(store_id='27090304716803', session_id='', target_id='', giga_category=req.giga_category, checkpoint=json.dumps(initial),
-                          created_at=datetime.now(timezone.utc).isoformat(), status='运行中', url=CATEGORIES[req.category][1])
+                          created_at=datetime.now(timezone.utc).isoformat(), status='运行中', url=partition_url or CATEGORIES[req.category][1])
             db.add(row); db.commit(); db.refresh(row); capture_id = row.id
         threading.Thread(target=run_category, args=(capture_id, req.category), daemon=True).start()
         return {'id': capture_id}
@@ -429,16 +1262,27 @@ def resume_capture(capture_id: int):
         with SessionLocal() as db:
             row = db.get(Capture, capture_id)
             if not row: raise HTTPException(404, '采集记录不存在')
-            if row.status not in ('失败', '不完整'): raise HTTPException(409, '仅可续采失败或不完整的任务')
+            if row.status not in ('失败', '不完整', '已暂停'): raise HTTPException(409, '仅可续采失败、不完整或已暂停的任务')
             if not row.checkpoint: raise HTTPException(409, '旧任务没有分页断点，无法安全续采；请新建任务')
             try: checkpoint = json.loads(row.checkpoint); category = checkpoint['category']
             except (ValueError, KeyError, TypeError): raise HTTPException(409, '任务断点损坏，无法续采')
+            if checkpoint.get('daily_target') and checkpoint.get('day') != str(datetime.now().date()):
+                raise HTTPException(409,'此任务已跨日，请新建今日采集')
             if category not in CATEGORIES or not checkpoint.get('url'): raise HTTPException(409, '任务没有可继续的分页断点')
             row.status = '运行中'; row.error = '正在从上次完成的页面继续'; db.commit()
         threading.Thread(target=run_category, args=(capture_id, category), daemon=True).start()
         return {'id': capture_id}
     except Exception:
         lock.release(); raise
+
+@router.post('/captures/{capture_id}/pause')
+def pause_capture(capture_id: int):
+    with SessionLocal() as db:
+        row = db.get(Capture, capture_id)
+        if not row: raise HTTPException(404, '采集记录不存在')
+        if row.status != '运行中' or not row.checkpoint: raise HTTPException(409, '仅可暂停运行中的类目采集')
+        row.status = '暂停中'; row.error = '正在完成当前页后暂停'; db.commit()
+        return {'ok': True}
 
 @router.get('/captures')
 def list_captures():
@@ -447,8 +1291,9 @@ def list_captures():
         result = []
         for r in rows:
             items = json.loads(r.data)
+            cp = json.loads(r.checkpoint or '{}')
             result.append({'id': r.id, 'created_at': r.created_at, 'status': r.status, 'error': r.error,
-                           'url': r.url, 'items': items[:100], 'count': len(items), 'store_id': r.store_id, 'giga_category': r.giga_category, 'can_resume': bool(r.checkpoint and json.loads(r.checkpoint).get('url'))})
+                           'url': r.url, 'items': items[:100], 'count': len(items), 'daily_target':cp.get('daily_target'), 'daily_count':cp.get('daily_count',0), 'focus':cp.get('focus',False), 'events':cp.get('events',[]), 'retries':cp.get('retries',0), 'restarts':cp.get('restarts',0), 'store_id': r.store_id, 'giga_category': r.giga_category, 'can_resume': bool(r.checkpoint and json.loads(r.checkpoint).get('url'))})
         return result
 
 @router.delete('/captures/{capture_id}')
@@ -457,6 +1302,8 @@ def delete_capture(capture_id: int):
         row = db.get(Capture, capture_id)
         if not row: raise HTTPException(404, '采集记录不存在')
         if row.status not in ('失败', '不完整'): raise HTTPException(409, '只能删除失败或不完整的采集记录')
+        db.execute(delete(CaptureProduct).where(CaptureProduct.capture_id == capture_id))
+        db.execute(delete(CapturePage).where(CapturePage.capture_id == capture_id))
         db.delete(row); db.commit()
         return {'ok': True}
 
@@ -478,6 +1325,17 @@ def category_items(giga_category: str, page: int = 1, size: int = 100, min_price
     if page < 1 or size < 1 or size > 200: raise HTTPException(400, '分页参数无效')
     validate_giga_category(giga_category)
     with SessionLocal() as db:
+        if giga_category == 'Bathroom Vanities':
+            pool = daily_pool(db, giga_category)
+            latest = [days[max(days)] for days in pool.values()]
+            latest.sort(key=lambda x:x['captured_at'], reverse=True)
+            items = [dict(item, capture_status=item['status']) for item in latest
+                     if item_matches(item, min_price, max_price, min_rating, min_reviews)]
+            ids = {item['capture_id'] for item in latest}
+            sources = [dict(r._mapping) for r in db.execute(select(
+                Capture.id, Capture.status, Capture.url, Capture.created_at
+            ).where(Capture.id.in_(ids)).order_by(Capture.id.desc()))]
+            return {'total': len(items), 'items': items[(page-1)*size:page*size], 'sources': sources}
         rows = db.scalars(select(Capture).where(Capture.giga_category == giga_category).order_by(Capture.id.desc())).all()
         seen_sources, seen_products, items, sources = set(), set(), [], []
         for row in rows:
@@ -500,15 +1358,18 @@ def category_items(giga_category: str, page: int = 1, size: int = 100, min_price
 def product_history(product_id: str, giga_category: str):
     validate_giga_category(giga_category)
     with SessionLocal() as db:
-        rows = db.scalars(select(Capture).where(Capture.giga_category == giga_category).order_by(Capture.id)).all()
+        days = daily_pool(db, giga_category, product_id).get(product_id, {})
         points = []
-        for row in rows:
-            item = next((x for x in json.loads(row.data) if x.get('product_id') == product_id), None)
-            if item:
-                points.append({'capture_id': row.id, 'captured_at': item.get('captured_at') or row.created_at,
-                               'status': row.status, 'source': item.get('source_category') or row.url,
-                               'price': item.get('price'), 'rating': item.get('rating'), 'reviews': item.get('reviews')})
+        if days:
+            today = datetime.now().date()
+            day = min(days)
+            while day <= today:
+                item = days.get(day, {})
+                points.append(dict(day=str(day), status=item.get('status','缺测'), source=item.get('source','—'),
+                                   **{k:item.get(k) for k in (*METRICS,'capture_id','captured_at')}))
+                day += timedelta(days=1)
         return {'product_id': product_id, 'points': points}
+
 
 def item_matches(item, min_price, max_price, min_rating, min_reviews):
     for field, threshold, op in [('price', min_price, 'min'), ('price', max_price, 'max'), ('rating', min_rating, 'min'), ('reviews', min_reviews, 'min')]:
@@ -528,5 +1389,7 @@ def capture_items(capture_id: int, page: int = 1, size: int = 100, min_price: fl
             item.setdefault('captured_at', row.created_at)
         items = [item for item in items if item_matches(item, min_price, max_price, min_rating, min_reviews)]
         return {'total': len(items), 'items': items[(page-1)*size:page*size]}
+
+import backend.focus as focus
 
 threading.Thread(target=schedule_loop, daemon=True, name='competitor-scheduler').start()

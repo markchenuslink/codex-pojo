@@ -282,3 +282,27 @@ def giga_sync_full(s:Session=Depends(db)):
 
 from backend.competitors import router as competitors_router
 app.include_router(competitors_router)
+
+@app.get('/api/bathroom-vanities/attributes')
+def bathroom_vanity_attributes(source: str, capture_id: int | None = None, s: Session = Depends(db)):
+ from backend.vanities import FIELDS, enrich
+ from backend.competitors import Capture
+ if source == 'giga':
+  records = [{'sku': p.sku, 'name': p.name, 'seller': p.seller, 'image_url': p.image_url}
+             for p in s.scalars(select(Product).where(Product.category == 'Bathroom Vanities')).all()]
+ elif source == 'homedepot':
+  if capture_id is None: raise HTTPException(400, '请选择采集任务')
+  capture = s.get(Capture, capture_id)
+  if not capture: raise HTTPException(404, '采集任务不存在')
+  if capture.giga_category != 'Bathroom Vanities': raise HTTPException(400, '采集任务未关联 Bathroom Vanities')
+  records = json.loads(capture.data)
+ else: raise HTTPException(400, 'source 必须为 giga 或 homedepot')
+ return {'source': source, 'capture_id': capture_id if source == 'homedepot' else None,
+         'fields': FIELDS, 'total': len(records), 'items': enrich(records)}
+
+@app.get('/api/selection/candidates')
+def selection_candidates(category: str = 'Bathroom Vanities', s: Session = Depends(db)):
+ from backend.competitors import Capture
+ from backend.selection_rules import build_candidates
+ if category != 'Bathroom Vanities': raise HTTPException(400, '目前只支持 Bathroom Vanities')
+ return build_candidates(s, category, Capture, Product)
