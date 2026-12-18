@@ -251,7 +251,7 @@ onUnmounted(()=>window.clearInterval(timer))
       </div>
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false"/>
-    <div v-if="!collecting" class="summary">
+    <div v-if="!collecting && view!=='云仓匹配'" class="summary">
       <template v-if="view==='重点监测'">
         <div>今日有效 / 待跟踪<strong>{{measured}} / {{tracked.length}}</strong></div>
         <div>五日达标入库<strong>{{focus.items.length-tracked.length}}</strong></div>

@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import CandidateBoard from './CandidateBoard.vue'
 import ProductThumbnail from './ProductThumbnail.vue'
 import { computed, ref } from 'vue'
 const props=defineProps<{data:any,library:boolean,platform:string,category:string}>()
-const query=ref(''), only=ref(false)
+const query=ref('')
 const money=(n:any)=>n==null?'—':'$'+Number(n).toFixed(2)
 const pct=(n:any)=>n==null?'—':n+'%'
 const signed=(n:any)=>n==null?'—':(n>0?'+':'')+n
@@ -48,23 +49,27 @@ function download(){
   a.click()
   setTimeout(()=>URL.revokeObjectURL(url),1000)
 }
-const rows=computed(()=>props.data.items.filter((r:any)=>
-  (!only.value||ready(r)) && match([r.title,r.id,...r.market.offers.map((p:any)=>p.sku+' '+p.name)].join(' ')))
-  .sort((a:any,b:any)=>Number(ready(b))-Number(ready(a))||Number(b.metrics.approved)-Number(a.metrics.approved)||
-    (b.metrics.growth_pct??-1)-(a.metrics.growth_pct??-1)||(b.metrics.delta??0)-(a.metrics.delta??0)))
 const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.product?.name,...r.references.map((ref:any)=>ref.item.title)].join(' '))))
 </script>
 <template>
   <div class="supply">
-    <div class="toolbar">
-      <b>{{library?'GIGA 选品库':'重点商品与云仓匹配'}} · {{library?picks.length:rows.length}}</b>
-      <el-checkbox v-if="!library" v-model="only">仅看竞争较低且有货源</el-checkbox>
+    <div v-if="library" class="toolbar">
+      <b>GIGA 选品库 · {{picks.length}}</b>
       <el-input v-model="query" placeholder="搜索 SKU、标题或竞品" clearable style="width:225px"/>
     </div>
+    <div v-else class="intro">
+      <div><h2>竞品对标优先级</h2><p>先看规格匹配、竞争和价差，再用连续五日数据验证动销。价差不等于利润，评论不代表销量。</p></div>
+      <el-popover placement="bottom-end" trigger="click" :width="380">
+        <template #reference><el-button link type="primary">如何判断优先级？</el-button></template>
+        <b>优先核对条件</b>
+        <p>竞争较低、匹配 ≥80 分、无已知规格差异、售价高于供货价，至少两个有效日且评论和评分未回落。此分组仅供复核，不改变入库条件。</p>
+        <p>在返回的货源中先选正价差，再按差异少、匹配分高、价差大、库存多排序。组内先看动销达标、评论净增、匹配分、有效天数，再看相似款少和价差大。</p>
     <p v-if="!library">{{category}} 可匹配云仓商品 {{data.stock}} 件。<template v-if="custom">按标题词、尺寸和颜色比对，排除已知尺寸或颜色不相符的商品。至少两项相符且得分 ≥65，需人工复核。</template><template v-else>按宽度 ±1 英寸、盆数、安装方式与台面筛选，至少两项属性相符且匹配分 ≥65。规格来自标题或链接，款式和尺寸需复核。</template></p>
-    <el-alert v-if="!library && !data.peer_metrics" type="warning" :closable="false" title="相似款为本地预览快照。重启 Lowe’s 服务后，实时匹配和自动入库将使用新规则。"/>
     <p v-if="!library">可比样本为规格可比、价格区间与参考价 ±25% 重叠且有评分和评论的 {{platform}} 商品。相似款还需规格 ≥65 分、起售价差 ≤10%、评论数差 ≤20%、评分差 ≤0.3 分。至少 {{data.rules.min_peers}} 件可比样本且相似款不超过 {{data.rules.max_similar}} 件才标记竞争较低。评论和评分变化仅作动销参考。</p>
-    <p v-else>按 GIGA SKU 合并，显示最新同步库存及供货价。展开可查看入库时的竞品、五日指标和匹配依据。缺货或已下架的货源仅保留历史参考。</p>
+      </el-popover>
+    </div>
+    <el-alert v-if="!library && !data.peer_metrics" type="warning" :closable="false" title="相似款为本地预览快照。重启 Lowe’s 服务后，实时匹配和自动入库将使用新规则。"/>
+    <p v-if="library">按 GIGA SKU 合并，显示最新同步库存及供货价。展开可查看入库时的竞品、五日指标和匹配依据。缺货或已下架的货源仅保留历史参考。</p>
     <div v-if="library" class="detail">
       <b>AI 复核准备 · 尚未接入模型</b>
       <p>重点监测 {{data.items.length}} 件，其中 {{preview.length}} 件竞争较低且有相似货源，{{preview.filter((r:any)=>r.metrics.days===5).length}} 件已有连续五日数据。候选仅作预览，不计入选品库。</p>
@@ -110,8 +115,7 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
         <a v-for="r in row.references" :key="r.item.id" :href="r.item.url" target="_blank" rel="noopener">#{{r.item.id}} ↗ </a>
       </template></el-table-column>
     </el-table>
-    <el-table v-else :data="rows" row-key="id" empty-text="暂无匹配记录，请先添加重点监测商品">
-      <el-table-column type="expand"><template #default="{row}">
+    <CandidateBoard v-else :items="data.items" :platform="platform" @inspect="inspect" v-slot="{row}">
         <div class="detail">
           <b>{{custom?category:row.market.spec.width?row.market.spec.width+' 英寸 · '+row.market.spec.source:'宽度未确认'}}　{{row.metrics.reason}}</b>
           <p v-for="s in trend(row.samples)" :key="s.day">{{s.day}}　{{money(s.price)}}　日涨跌 {{s.change}}　评分 {{s.rating}}　评论 {{s.reviews}}</p>
@@ -130,31 +134,14 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
             </div>
           </div>
         </div>
-      </template></el-table-column>
-      <el-table-column :label="platform+' 参考商品'"  min-width="210"><template #default="{row}">
-        <div class="reference"><ProductThumbnail :src="row.image" :alt="row.title"/><div><a :href="row.url" target="_blank" rel="noopener">{{row.title}}</a>
-        <p>#{{row.id}} · {{money(row.samples[0]?.price??row.price)}} · {{row.metrics.days}}/5 天<br/>评分 {{row.samples[0]?.rating ?? row.rating ?? '—'}} · 评论 {{row.samples[0]?.reviews ?? row.reviews ?? '—'}}</p></div></div>
-      </template></el-table-column>
-      <el-table-column label="动销参考" width="175"><template #default="{row}">
-        评论 {{signed(row.metrics.delta)}} / {{pct(row.metrics.growth_pct)}}<br/>评分 {{signed(row.metrics.gain)}}<br/>单日最大 {{pct(row.metrics.daily_max)}}<br/>区间波动 {{pct(row.metrics.swing)}}
-      </template></el-table-column>
-      <el-table-column label="同平台竞争" width="135"><template #default="{row}">
-        <el-tag :type="row.market.pressure==='竞争较低'?'success':'info'">{{row.market.pressure}}</el-tag><p>相似 {{row.market.similar}} / 可比 {{row.market.peers}}</p>
-      </template></el-table-column>
-      <el-table-column label="GIGA 相似货源" min-width="170"><template #default="{row}">
-        <div v-for="p in row.market.offers" :key="p.sku"><b>{{p.sku}}</b> · {{p.score}} 分<p>{{money(p.cost)}} · 库存 {{p.stock}}</p></div>
-        <span v-if="!row.market.offers.length">暂无可信匹配</span>
-      </template></el-table-column>
-      <el-table-column label="入库状态" width="125"><template #default="{row}">
-        {{row.admitted?'已入库':!ready(row)?(row.market.pressure!=='竞争较低'?row.market.pressure:'缺少货源'):row.metrics.approved?'待复核':row.metrics.reason}}
-      </template></el-table-column>
-    </el-table>
+    </CandidateBoard>
   </div>
 </template>
 <style scoped>
 .supply{background:white;padding:20px;border:1px solid #dfe7f0;border-radius:12px}
-.reference{display:flex;align-items:center;gap:12px}
-.reference>div:last-child{flex:1;min-width:0}
+.intro{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+.intro h2{font-size:18px;margin:0;color:#182c47}
+.intro p{margin-bottom:0;font-size:13px}
 .toolbar,.offer{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
 p{font-size:12px;color:#586b82;line-height:1.65;margin:5px 0 10px}
 .detail{background:#f5f8fd;padding:18px 28px}
