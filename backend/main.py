@@ -69,12 +69,20 @@ def db():
  s=SessionLocal()
  try: yield s
  finally: s.close()
+from backend import suppliers as supplier_data
+with engine.begin() as conn:
+ supplier_data.setup(conn)
 from contextlib import asynccontextmanager
 from backend import store_cleanup
 @asynccontextmanager
 async def lifespan(app):
+ from backend import competitors
  store_cleanup.start()
- yield
+ stop=competitors.start_scheduler()
+ try:
+  yield
+ finally:
+  stop.set()
 
 app=FastAPI(title='选品上架系统 API',version='0.1.0',lifespan=lifespan)
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
@@ -137,9 +145,6 @@ def export_listings(s:Session=Depends(db)):
 @app.post('/api/tasks')
 def create_task(data:dict,s:Session=Depends(db)):
  t=Task(name=data.get('name','新任务'),source=data.get('source','手动'),status='待配置',schedule=data.get('schedule','每天 02:00')); s.add(t); s.commit(); return {'id':t.id}
-@app.get('/api/suppliers')
-def suppliers(s:Session=Depends(db)):
- return [{'name':'供应商数据待同步','tier':'—','index':'—','return_rate':'—','stock_value':'—','note':'当前工作区仅含 GIGA 收藏夹库存样本'}]
 @app.get('/api/recommendations')
 def recommendations(): return []
 @app.post('/api/selection/run')
@@ -206,7 +211,7 @@ def overview(s:Session=Depends(db)):
  cats=[{'name':n or '待分类','count':c} for n,c in s.execute(select(Product.category,func.count(Product.id)).group_by(Product.category).order_by(func.count(Product.id).desc())).all()]
  return {'products':total,'low_stock':low,'pending_listings':pending,'categories':cats,'environment':GIGA_ENV,'snapshot_time':s.scalar(select(func.max(InventorySnapshot.captured_at)))}
 @app.get('/api/products')
-def products(q:str='',category:str='',stock_status:str='',min_stock:int|None=None,max_stock:int|None=None,page:int=1,size:int=50,s:Session=Depends(db)):
+def products(q:str='',category:str='',stock_status:str='',min_stock:int|None=None,max_stock:int|None=None,page:int=1,size:int=50,s:Session=Depends(db),sort_by:str="",sort_order:str="asc"):
  stmt=select(Product)
  if q: stmt=stmt.where((Product.sku.contains(q))|(Product.name.contains(q)))
  if category: stmt=stmt.where(Product.category==category)
@@ -216,23 +221,32 @@ def products(q:str='',category:str='',stock_status:str='',min_stock:int|None=Non
  if min_stock is not None: stmt=stmt.where(Product.stock>=min_stock)
  if max_stock is not None: stmt=stmt.where(Product.stock<=max_stock)
  total=s.scalar(select(func.count()).select_from(stmt.subquery())) or 0
- rows=s.scalars(stmt.order_by(Product.name).offset((page-1)*size).limit(min(size,500))).all()
- now=datetime.now(); periods={'24h':24,'3d':72,'7d':168,'30d':720}
- def stock_at(product_id:int,hours:int):
+ now=datetime.now()
+ def baseline(value,hours):
   cutoff=(now-timedelta(hours=hours)).isoformat(timespec='seconds')
-  return s.scalar(select(func.coalesce(InventorySnapshot.seller_available,InventorySnapshot.available)).where(InventorySnapshot.product_id==product_id,InventorySnapshot.captured_at<=cutoff).order_by(InventorySnapshot.captured_at.desc(),InventorySnapshot.id.desc()).limit(1))
- def price_at(product_id:int,hours:int):
-  cutoff=(now-timedelta(hours=hours)).isoformat(timespec='seconds')
-  return s.scalar(select(func.coalesce(InventorySnapshot.discounted_price,InventorySnapshot.price)).where(InventorySnapshot.product_id==product_id,InventorySnapshot.captured_at<=cutoff).order_by(InventorySnapshot.captured_at.desc(),InventorySnapshot.id.desc()).limit(1))
+  return (select(value).where(InventorySnapshot.product_id==Product.id,InventorySnapshot.captured_at<=cutoff)
+          .order_by(InventorySnapshot.captured_at.desc(),InventorySnapshot.id.desc()).limit(1)
+          .correlate(Product).scalar_subquery())
+
+ current_stock=func.coalesce(Product.seller_available,Product.buyer_available)
+ past_stock=func.coalesce(InventorySnapshot.seller_available,InventorySnapshot.available)
+ periods={'24h':24,'3d':72,'7d':168,'30d':720}
+ changes={key:(current_stock-baseline(past_stock,hours)).label('stock_change_'+key) for key,hours in periods.items()}
+ current_price=func.coalesce(Product.discounted_price,Product.price)
+ past_price=baseline(func.coalesce(InventorySnapshot.discounted_price,InventorySnapshot.price),168)
+ price_delta=(((current_price-past_price)*100.0)/func.nullif(past_price,0)).label('price_change_7d')
+ sortable={col.key:col for col in (Product.stock,Product.buyer_available,Product.buyer_estimated,
+           Product.seller_available,Product.price,Product.discounted_price,Product.updated,*changes.values(),price_delta)}
+ if sort_order not in ('asc','desc') or (sort_by and sort_by not in sortable):
+  raise HTTPException(400,'无效的商品排序参数')
+ stmt=stmt.add_columns(*changes.values(),price_delta)
+ if sort_by:
+  col=sortable[sort_by]
+  stmt=stmt.order_by((col.desc() if sort_order=='desc' else col.asc()).nulls_last())
+ rows=s.execute(stmt.order_by(Product.name,Product.id).offset((page-1)*size).limit(min(size,500)))
  items=[]
- for p in rows:
-  stock_changes={}
-  current_stock=p.seller_available if p.seller_available is not None else p.buyer_available
-  for key,hours in periods.items():
-   baseline=stock_at(p.id,hours)
-   stock_changes[key]=current_stock-baseline if current_stock is not None and baseline is not None else None
-  price_baseline=price_at(p.id,168); current_effective=p.discounted_price if p.discounted_price is not None else p.price
-  price_change_7d=((current_effective-price_baseline)/price_baseline*100) if current_effective is not None and price_baseline not in (None,0) else None
+ for p,*deltas,price_change_7d in rows:
+  stock_changes=dict(zip(periods,deltas))
   items.append({'id':p.id,'sku':p.sku,'name':p.name,'stock':p.stock,'buyer_available':p.buyer_available,'buyer_estimated':p.buyer_estimated,'seller_available':p.seller_available,'price':p.price,'discounted_price':p.discounted_price,'price_change_7d':price_change_7d,'stock_changes':stock_changes,'status':p.status,'updated':p.updated,'category':p.category,'category_path':p.category_path,'seller':p.seller,'image_url':p.image_url})
  return {'items':items,'total':total,'page':page}
 @app.post('/api/giga/sync/images')
@@ -250,10 +264,43 @@ def giga_sync_images(s:Session=Depends(db)):
   except Exception as e:
    s.rollback(); errors.append({'offset':start,'error':str(e)[:300]})
  return {'products':len(rows),'images_updated':updated,'errors':errors}
+@app.get('/api/suppliers')
+def supplier_report(s:Session=Depends(db)):
+ return supplier_data.report(s)
+
+@app.post('/api/suppliers/ratings')
+def supplier_ratings(s:Session=Depends(db)):
+ return supplier_data.refresh(s,giga_post)
+
 @app.post('/api/giga/sync/full')
 def giga_sync_full(s:Session=Depends(db)):
+ return sync_inventory(s)
+
+def sync_inventory(s, daily=False):
+ import sqlite3
+ from contextlib import closing
+ with closing(sqlite3.connect(ROOT/'supplier-lock.db',timeout=0)) as lock:
+  try: lock.execute('BEGIN IMMEDIATE')
+  except sqlite3.OperationalError: raise HTTPException(409,'库存同步正在运行')
+  if daily and lock.execute('SELECT 1 FROM sqlite_master WHERE name="runs"').fetchone():
+   if lock.execute("SELECT 1 FROM runs WHERE day=?", (date.today().isoformat(),)).fetchone():
+    return {'already_done':True}
+  result=collect_inventory(s,daily)
+  if daily:
+   lock.execute('CREATE TABLE IF NOT EXISTS runs(day TEXT PRIMARY KEY, captured TEXT)')
+   lock.execute('INSERT OR REPLACE INTO runs VALUES (?,?)',(date.today().isoformat(),result['snapshot_time']))
+   lock.commit()
+  return result
+
+def collect_inventory(s,daily):
  first=giga_post('/buyer/product/skus/v1',{'page':1,'pageSize':5000}); pageinfo=first.get('pageInfo',{}); allrows=list(first.get('records',[]))
  for page in range(2,int(pageinfo.get('totalPage',1))+1): allrows.extend(giga_post('/buyer/product/skus/v1',{'page':page,'pageSize':5000}).get('records',[]))
+ skus=list(dict.fromkeys(str(r.get('sku') or '').strip() for r in allrows))
+ skus=[sku for sku in skus if sku]
+ if not skus or len(allrows)<int(pageinfo.get('totalNum') or 0):
+  raise HTTPException(502,'GIGA 商品分页不完整，保留上次快照')
+ known=set(s.scalars(select(Product.sku).where(Product.seller!='', Product.category!='待分类'))) if daily else set()
+ batches=supplier_data.fetch_batches(giga_post,skus,known)
  now=datetime.now().isoformat(timespec='seconds'); bysku={}
  for row in allrows:
   sku=str(row.get('sku') or '').strip()
@@ -263,32 +310,35 @@ def giga_sync_full(s:Session=Depends(db)):
    else: p.name=row.get('productName') or p.name; p.updated=row.get('updateTime') or p.updated
    bysku[sku]=p
  s.flush(); skus=list(bysku)
- errors=[]; batches=[skus[i:i+200] for i in range(0,len(skus),200)]
- for batch in batches:
-  details=[]; inventories=[]; prices=[]
-  for path,payload,target in [('/buyer/product/detailInfo/v1',{'skus':batch},details),('/buyer/inventory/quantity/v2',{'skus':batch},inventories),('/buyer/product/price/v1',{'skus':batch},prices)]:
-   try:
-    got=giga_post(path,payload); target.extend(got if isinstance(got,list) else got.get('records',[]))
-   except HTTPException as e: errors.append({'path':path,'detail':e.detail})
+ for batch,details,inventories,prices in batches:
   dm={str(x.get('sku')):x for x in details}; im={str(x.get('sku')):x for x in inventories}; pm={str(x.get('sku')):x for x in prices}
   for sku in batch:
    p=bysku[sku]; d=dm.get(sku,{}); inv=im.get(sku,{}); buyer=inv.get('buyerInventoryInfo') or {}; sellerinv=inv.get('sellerInventoryInfo') or {}; price=pm.get(sku,{})
    cp=d.get('categoryPath') or d.get('categoryName') or d.get('category') or ''
    if isinstance(cp,list): cp=' / '.join(str(x.get('name') if isinstance(x,dict) else x) for x in cp)
-   p.category_path=str(cp); p.category=str(cp).split('>>')[-1].split('/')[-1].strip() if cp else '待分类'; p.seller=(d.get('sellerInfo') or price.get('sellerInfo') or {}).get('sellerStore','')
+   if cp:
+    p.category_path=str(cp); p.category=str(cp).split('>>')[-1].split('/')[-1].strip()
+   p.seller=(price.get('sellerInfo') or d.get('sellerInfo') or {}).get('sellerStore') or p.seller or ''
    p.image_url=product_image(d) or p.image_url
    available=buyer.get('totalBuyerAvailableInventory'); estimated=buyer.get('buyerEstimatedInventory'); seller_available=sellerinv.get('sellerAvailableInventory')
    p.buyer_available=available; p.buyer_estimated=estimated; p.seller_available=seller_available; p.stock=seller_available if seller_available is not None else available
    p.price=price.get('exclusivePrice') or price.get('price') or price.get('promotionPrice') or price.get('discountedPrice')
    p.discounted_price=price.get('discountedPrice') or price.get('discountPrice') or price.get('promotionPrice')
    p.inventory_json=json.dumps(inv,ensure_ascii=False)
+   supplier_data.save_rating(s,price.get('sellerInfo') or d.get('sellerInfo') or {},now)
+   s.execute(text('INSERT OR REPLACE INTO giga_snapshot_info VALUES (:t,:id,:name,:currency)'),
+             dict(t=now,id=p.id,name=p.seller,currency=price.get('currency') or ''))
    s.add(InventorySnapshot(product_id=p.id,captured_at=now,available=available,estimated=estimated,seller_available=seller_available,price=p.price,discounted_price=p.discounted_price))
  s.commit()
- return {'environment':GIGA_ENV,'total_favorites':len(skus),'synced':len(skus),'categories':len({p.category for p in bysku.values()}),'stock_updated':sum(p.stock is not None for p in bysku.values()),'prices_updated':sum(p.price is not None for p in bysku.values()),'snapshot_time':now,'errors':errors[:10]}
+ return {'environment':GIGA_ENV,'total_favorites':len(skus),'synced':len(skus),'categories':len({p.category for p in bysku.values()}),'stock_updated':sum(p.stock is not None for p in bysku.values()),'prices_updated':sum(p.price is not None for p in bysku.values()),'snapshot_time':now,'errors':[]}
 
 
 from backend.competitors import router as competitors_router
 app.include_router(competitors_router)
+from backend.hd_selection import router as hd_router
+app.include_router(hd_router)
+from backend import lowes, market_scope
+app.include_router(lowes.routes,prefix='/api/hd/categories',dependencies=[Depends(market_scope.dependency('hd'))])
 
 @app.get('/api/bathroom-vanities/attributes')
 def bathroom_vanity_attributes(source: str, capture_id: int | None = None, s: Session = Depends(db)):
@@ -313,3 +363,6 @@ def selection_candidates(category: str = 'Bathroom Vanities', s: Session = Depen
  from backend.selection_rules import build_candidates
  if category != 'Bathroom Vanities': raise HTTPException(400, '目前只支持 Bathroom Vanities')
  return build_candidates(s, category, Capture, Product)
+
+from backend.product_sheets import register as register_product_sheets
+register_product_sheets(app, db, Product, giga_post)

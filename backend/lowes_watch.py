@@ -3,7 +3,7 @@ import base64
 import json
 import math
 import sqlite3
-from backend import store_cleanup
+from backend import store_cleanup, market_scope as scope
 from backend import lowes_selection as selection
 import threading
 import time
@@ -159,7 +159,7 @@ def tick(database,guard):
     try:
         with database() as db:
             db.execute("UPDATE watch_config SET running=1,queued=0,last=?,message='开始检查'",(str(date.today()),))
-        threading.Thread(target=run,args=(database,guard),daemon=True).start()
+        threading.Thread(target=scope.worker(run),args=(database,guard),daemon=True).start()
         return True
     except Exception:
         guard.release()
@@ -167,7 +167,8 @@ def tick(database,guard):
 
 
 def run(database,guard):
-    from backend.lowes import STORE, NAME
+    from backend.lowes import store_info
+    STORE,NAME=store_info()
     session=target=None
     day=date.today()
     done=miss=0
@@ -180,12 +181,16 @@ def run(database,guard):
             message='今日无待测商品'
             return
         session=nested(cli('session','start','--agent','codex','--model','gpt-6',
-                           '--summary','Lowe’s 五日重点监测'),'cli_session_id')
+                           '--summary',NAME+' '+scope.category()+' 五日重点监测'),'cli_session_id')
         store_cleanup.barrier()
         cli('store','open','--id',STORE,'--expected-name',NAME,'--session',session,
             '--request-timeout','90s',json_result=False)
         store_cleanup.remember(STORE)
         args=('--store-id',STORE,'--session',session)
+        if scope.hd():
+            from backend import competitors
+            from types import SimpleNamespace
+            target=competitors.CaptureTab(SimpleNamespace())
         for item in todo:
             with database() as db:
                 if day!=date.today() or db.execute('SELECT running FROM watch_config').fetchone()[0]!=1:
@@ -193,6 +198,13 @@ def run(database,guard):
                     break
                 db.execute('UPDATE watch_config SET message=?',(f'检查 {done+miss+1}/{len(todo)} · {item["id"]}',))
             pid=item['id']
+            if scope.hd():
+                result=scope.hd_detail(STORE,session,target,item)
+                if date.today()!=day: raise ValueError('已跨日，停止监测')
+                with database() as db:
+                    if record(db,pid,result,day): done+=1
+                    else: miss+=1
+                continue
             url=urlsplit(item['url'])
             if (url.scheme!='https' or url.netloc!='www.lowes.com' or not pid.isdigit()
                 or not url.path.startswith('/pd/') or url.path.rstrip('/').split('/')[-1]!=pid):

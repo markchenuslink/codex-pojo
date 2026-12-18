@@ -8,13 +8,26 @@ import sqlite3
 from urllib.parse import unquote, urlsplit
 
 from backend.competition import features
+from backend import market_scope as scope
 
 GIGA = Path(__file__).resolve().parent.parent / 'data.db'
 LABELS = dict(color='柜色',sink='盆数',mount='安装',top='台面',material='材质',style='风格')
 
 
+def title_spec(text):
+    words=set(re.findall(r'[a-z0-9]+',text))-set('and with the for set pack inch inches from this that into'.split())
+    words={w.rstrip('s') for w in words if len(w)>2 and not w.isdigit()}
+    sizes=set(re.findall(r'(?<![\d.])(\d+(?:\.\d+)?)\s*[- ]?(?:in(?:ch(?:es)?)?\b|")',text))
+    colors=words & set('black white gray grey green blue gold chrome walnut brown ivory beige silver red bronze'.split())
+    attrs={'word:'+v:v for v in words-colors}
+    attrs.update({'color:'+v:v for v in colors})
+    attrs.update({'size:'+str(float(v)):v for v in sizes})
+    return dict(width=None,source='商品标题',attrs=attrs,generic=True)
+
+
 def spec(row):
     title = (row.get('title') or row.get('name') or '').lower().replace("''",'"')
+    if scope.current.get(): return title_spec(title)
     slug = unquote(urlsplit(row.get('url','')).path).split('/')
     alt = slug[-2].replace('-',' ') if len(slug)>2 else ''
     width = None
@@ -39,12 +52,22 @@ def supply():
         con.row_factory=sqlite3.Row
         rows=con.execute("""SELECT sku,name,seller,image_url,updated, seller_available AS stock,
           CASE WHEN discounted_price>0 THEN discounted_price ELSE price END AS cost
-          FROM products WHERE category='Bathroom Vanities' AND seller_available>0""")
+          FROM products WHERE category=? AND seller_available>0""",(scope.category(),))
+        if scope.current.get(): return {r["sku"]:dict(r) for r in rows}
         return {r['sku']:dict(r) for r in rows if re.search(r'\bvanit(?:y|ies)\b',r['name'],re.I)
                 and not re.search(r'\b(?:vanity tops?|side cabinet|sink only|mirror only)\b',r['name'],re.I)}
 
 
 def compare(a,b):
+    if a.get('generic'):
+        x,y=a['attrs'],b['attrs']
+        for prefix in ('size:','color:'):
+            left={k for k in x if k.startswith(prefix)}
+            right={k for k in y if k.startswith(prefix)}
+            if left and right and left.isdisjoint(right): return None
+        common=x.keys() & y.keys()
+        score=round(200*len(common)/max(1,len(x)+len(y)))
+        return dict(score=score,matches=sorted({x[k] for k in common}),differences=[])
     if not a['width'] or not b['width'] or abs(a['width']-b['width'])>1: return None
     x,y=a['attrs'],b['attrs']
     if any(k in x and k in y and x[k]!=y[k] for k in ('sink','mount','top')): return None
@@ -60,30 +83,42 @@ def catalog(db):
         (SELECT pid,max(job) AS job FROM observations GROUP BY pid) USING(pid,job)""")]
 
 
+def rated(p):
+    return 0 < (p.get('rating') or 0) <= 5 and p.get('reviews') is not None and p['reviews'] > 0
+
+
+def close_metrics(reference, candidate):
+    return (abs(candidate['price'] - reference['price']) <= reference['price'] * .10 + 1e-9
+            and abs(candidate['reviews'] - reference['reviews']) <= reference['reviews'] * .20
+            and abs(candidate['rating'] - reference['rating']) <= .30 + 1e-9)
+
+
 class Market:
     def __init__(self, listings, stock):
         self.peers=[(p,spec(p)) for p in listings]
         self.stock=[(p,spec(p)) for p in stock.values()]
 
-    def evaluate(self,item,rules,price):
+    def evaluate(self,item,rules,reference):
+        price=reference.get('price')
         base=spec(item)
         peers,hits,offers=[],[],[]
         for p,detail in self.peers:
             if p['id']==item['id'] or not p.get('price') or not price: continue
             if p['price']>price*1.25 or (p.get('high') or p['price'])<price*.75: continue
             match=compare(base,detail)
-            if not match or len(detail['attrs'])<2: continue
+            if not rated(p) or not match or len(detail['attrs'])<2: continue
             peers.append(p)
-            if match['score']>=65:
-                hits.append(dict(id=p['id'],title=p['title'],url=p['url'],score=match['score']))
+            if match['score']>=65 and rated(reference) and close_metrics(reference,p):
+                hits.append(dict(id=p['id'],title=p['title'],url=p.get('url'),score=match['score'],
+                                 image=p.get('image'),price=p['price'],rating=p['rating'],reviews=p['reviews']))
         hits.sort(key=lambda p:-p['score'])
         for p,detail in self.stock:
             match=compare(base,detail)
             if match and match['score']>=65 and len(match['matches'])>=2:
                 offers.append(dict(**p,**match,width=detail['width']))
         offers.sort(key=lambda p:(-p['score'],-p['stock'],p['sku']))
-        if not base['width'] or len(base['attrs'])<2: pressure='规格不足'
-        elif len(peers)<rules.min_peers: pressure='样本不足'
+        if (not base.get('generic') and not base['width']) or len(base['attrs'])<2: pressure='规格不足'
+        elif not rated(reference) or len(peers)<rules.min_peers: pressure='样本不足'
         elif len(hits)>rules.max_similar: pressure='竞争偏高'
         else: pressure='竞争较低'
         return dict(spec=base,pressure=pressure,peers=len(peers),similar=len(hits),
@@ -93,7 +128,7 @@ class Market:
 def admit(db,pid,day,samples,metrics,rules):
     item=json.loads(db.execute('SELECT body FROM observations WHERE pid=? ORDER BY job DESC LIMIT 1',(pid,)).fetchone()[0])
     market=Market(catalog(db),supply())
-    result=market.evaluate(item,rules,samples[str(day)]['price'])
+    result=market.evaluate(item,rules,samples[str(day)])
     if result['pressure']!='竞争较低' or not result['offers']: return
     reference=dict(item=item,day=str(day),samples=samples,metrics=metrics,
                    rules=rules.model_dump(),market=result)

@@ -11,28 +11,26 @@ import backend.focus as f
 
 
 class FocusTest(unittest.TestCase):
-    def test_refresh_then_restart_only_if_needed(self):
-        for clicked, blocked in [(True,False),(True,True),(False,True)]:
-            cp = dict(size=1,pending=['1'])
-            row = Mock(status='运行中')
-            tab = Mock(target='buyer')
-            error = c.RefreshablePage('HTTP 403')
-            with patch.object(c,'read_detail',side_effect=[error,'product']) as read, \
-                 patch.object(c,'cli',return_value={'result':clicked}), \
-                 patch.object(c,'check_navigation',side_effect=error if blocked else None), \
-                 patch.object(c,'confirm_store_connection'), patch.object(f.time,'sleep'), \
-                 patch.object(c,'reconnect_store') as restart:
-                args = (Mock(),row,cp,'store','session',tab,dict(url='url'))
-                self.assertEqual(f.focus_detail(*args),'product')
-                self.assertEqual(read.call_args.kwargs.get('refreshed',False),not blocked)
-                if blocked:
-                    restart.assert_called_once_with('store','session',tab,restart=True)
-                    read.side_effect = error
-                    with self.assertRaisesRegex(ValueError,'已重启'):
-                        f.focus_detail(*args)
+    def test_detail_restarts_once_and_keeps_pending_on_failure(self):
+        for first in (None,TimeoutError()):
+            for second in (None,self.product(1)):
+                cp=dict(size=1,pending=['1'])
+                row=Mock(status='运行中')
+                with patch.object(c,'read_detail',side_effect=[first,second]) as read, patch.object(c,'confirm_store_connection'), patch.object(c,'reconnect_store') as restart:
+                    self.assertEqual(f.focus_detail(Mock(),row,cp,'s','session',Mock(),self.product(1)),second)
+                    self.assertEqual(read.call_count,2)
                     self.assertEqual(restart.call_count,1)
-                else:
-                    restart.assert_not_called()
+                    self.assertEqual(cp['pending'],['1'])
+                    if not second: self.assertEqual(row.status,'已暂停')
+
+    def test_denial_keeps_pending_without_restart(self):
+        row=Mock(status='运行中')
+        cp=dict(size=1,pending=['1'])
+        with patch.object(c,'read_detail',side_effect=c.RefreshablePage('HTTP 403')),patch.object(c,'reconnect_store') as restart:
+            self.assertIsNone(f.focus_detail(Mock(),row,cp,'s','session',Mock(),self.product(1)))
+            self.assertEqual(row.status,'已暂停')
+            self.assertEqual(cp['pending'],['1'])
+            restart.assert_not_called()
 
     def setUp(self):
         engine = create_engine('sqlite://')

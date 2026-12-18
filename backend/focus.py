@@ -257,8 +257,11 @@ def tick():
         if not c.lock.acquire(blocking=False): return
         started = False
         try:
-            result,_,_ = snapshot(db,plan,fill=True)
-            ids = [x['product_id'] for x in result['watched'] if x['url'] and not x['today']]
+            db.refresh(plan)
+            if not plan.queued and plan.last_day==today: return
+            latest,history = catalog(db)
+            ids = [pid for pid in json.loads(plan.members) if pid in latest and
+                   not history.get(pid,{}).get(now.date(),{}).get('rating')]
             plan.queued = False
             plan.last_day = today
             if not ids:
@@ -279,58 +282,35 @@ def tick():
             if not started: c.lock.release()
 
 
-REFRESH = r"""(() => {
-  if (location.protocol !== 'https:' || !['www.homedepot.com','homedepot.com'].includes(location.hostname)) return false;
-  const buttons = [...document.querySelectorAll('button,a,[role="button"],input[type="button"]')]
-    .filter(b => b.getClientRects().length && !b.disabled &&
-      /^refresh$/i.test((b.innerText || b.value || b.getAttribute('aria-label') || '').trim()));
-  if (buttons.length !== 1) return false;
-  buttons[0].click();
-  return true;
-})()"""
-
-
 def focus_detail(db,row,cp,store,session,tab,item):
-    try:
-        return c.read_detail(store,session,tab,item)
-    except c.RefreshablePage:
-        if not tab.target: raise
-
-    def progress(action):
+    for attempt in range(2):
+        try:
+            detail=c.read_detail(store,session,tab,item)
+            if detail and valid(detail) and detail['rating']>0:
+                return detail
+            reason='详情缺少有效价格、评分或评论'
+        except (ValueError,TimeoutError,c.subprocess.TimeoutExpired) as exc:
+            if c.access_blocked(str(exc)):
+                row.status='已暂停'
+                row.error='重点监测 · 访问受限，已保留断点 · '+str(exc)[:240]
+                db.commit()
+                return None
+            if not (c.restartable_page(exc) or c.temporary_failure(exc)): raise
+            reason=str(exc)[:240]
         db.refresh(row,['status'])
-        if row.status == '暂停中':
-            row.status = '已暂停'
-            row.error = '重点监测已暂停'
+        if row.status=='暂停中' or attempt:
+            row.status='已暂停'
+            row.error='重点监测已暂停' if not attempt else '重点监测 · 重启后仍未恢复 · '+reason
             db.commit()
-            return False
-        row.error = '重点监测 · ' + action
-        cp['events'] = (cp.get('events',[]) + [dict(time=datetime.now().strftime('%H:%M:%S'),
-            page=cp['size']-len(cp['pending'])+1, action=action, reason='Home Depot 页面访问受限')])[-30:]
-        row.checkpoint = json.dumps(cp)
+            return None
+        c.confirm_store_connection(store,session)
+        cp['restarts']=cp.get('restarts',0)+1
+        cp['events']=(cp.get('events',[])+[dict(time=datetime.now().strftime('%H:%M:%S'),
+            page=cp['size']-len(cp['pending'])+1,action='重启店铺浏览器，重读当前商品',reason=reason)])[-30:]
+        row.error='重点监测 · 重启店铺浏览器，重读当前商品'
+        row.checkpoint=json.dumps(cp)
         db.commit()
-        return True
-
-    if not progress('尝试点击页面 Refresh'): return None
-    try:
-        clicked = c.nested(c.cli('page','exec','--store-id',store,'--session',session,
-            '--target-id',tab.target,'--base64',c.base64.b64encode(REFRESH.encode()).decode()),'result')
-        if clicked is True:
-            for delay in (3, 5):
-                time.sleep(delay)
-                try:
-                    c.check_navigation(store,session,tab.target,item['url'])
-                except c.RefreshablePage:
-                    continue
-                return c.read_detail(store,session,tab,item,refreshed=True)
-    except Exception as exc:
-        if not c.temporary_failure(exc): raise
-    if cp.get('restarts'):
-        raise ValueError('Refresh 未恢复，重点监测本任务已重启过一次，请检查店铺后续采')
-    c.confirm_store_connection(store,session)
-    cp['restarts'] = 1
-    if not progress('Refresh 未恢复，重启紫鸟店铺并重试当前商品'): return None
-    c.reconnect_store(store,session,tab,restart=True)
-    return c.read_detail(store,session,tab,item)
+        c.reconnect_store(store,session,tab,restart=True)
 
 
 def collect(db,row,cp,items,store,session,tab):
@@ -344,10 +324,10 @@ def collect(db,row,cp,items,store,session,tab):
             return
         pid = cp['pending'][0]
         members = json.loads(db.scalar(select(Plan.members).where(Plan.id==1)) or '{}')
-        if pid in members and date.today() not in history.get(pid,{}):
+        if pid in members and not history.get(pid,{}).get(date.today(),{}).get('rating'):
             detail = focus_detail(db,row,cp,store,session,tab,latest[pid]) if pid in latest else None
             if row.status == '已暂停': return
-            if detail and valid(detail):
+            if detail and valid(detail) and detail['rating']>0:
                 detail['source_category']=SOURCE
                 items[pid]=detail
                 c.save_page(db,row.id,'focus',detail['url'],1,1,1,[detail])

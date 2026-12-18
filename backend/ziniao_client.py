@@ -53,11 +53,15 @@ class ZiniaoFailure(ValueError):
 
 def cli(*args, json_result=True, timeout=100, command_factory=cli_command):
     command = args[:2]
+    # All collection workers and reconnects go through this transport.
+    if command == ('store','open') and '--headless' not in args:
+        args = (*args,'--headless')
     safe = command in (('session','start'),('page','list'),('page','exec'),('page','wait-element'),('page','scroll')) or (command == ('page','visit') and '--new-page' not in args)
     for attempt in range(4):
         try:
             proc = subprocess.run(command_factory()+list(args),capture_output=True,text=True,
-                                  encoding='utf-8',errors='replace',timeout=timeout)
+                                  encoding='utf-8',errors='replace',timeout=timeout,
+                                  creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
         except subprocess.TimeoutExpired:
             raise TimeoutError(f"紫鸟 {' '.join(command)} 等待 {timeout} 秒超时") from None
         out, err = proc.stdout or '', proc.stderr or ''

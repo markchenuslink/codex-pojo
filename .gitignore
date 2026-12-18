@@ -6,3 +6,5 @@ frontend/dist/
 .env
 webdriver-pilot.json
 .competitor-capture.lock
+
+.listing-model/

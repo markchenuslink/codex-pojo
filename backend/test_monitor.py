@@ -9,6 +9,18 @@ import backend.competitors as c
 
 
 class MonitorTest(unittest.TestCase):
+    def test_background_store_open_only(self):
+        from backend import ziniao_client as client
+        with patch.object(client.subprocess,'run') as run:
+            run.return_value.returncode=0
+            run.return_value.stdout='{"ok":true}'
+            run.return_value.stderr=''
+            for args in [('store','open'),('store','open','--headless'),('page','list'),('store','close')]:
+                client.cli(*args,command_factory=lambda:['ziniao-cli'])
+                self.assertEqual(run.call_args.args[0].count('--headless'),int(args[:2]==('store','open')))
+                if client.os.name=='nt':
+                    self.assertEqual(run.call_args.kwargs['creationflags'],client.subprocess.CREATE_NO_WINDOW)
+
     def test_schedule_now_waits_then_runs_once(self):
         c.create_schedule(c.ScheduleRequest(category='bathroom-vanities',
             giga_category='Bathroom Vanities', start_at='now', days=2, daily_target=10))
@@ -114,10 +126,22 @@ class MonitorTest(unittest.TestCase):
         page = dict(items=[self.product(1)],range=[1,1,1])
         row,_,homes,reads = self.run_target(1,[ValueError('TIMEOUT'),page])
         self.assertEqual((row.status,homes,reads),('完成',2,2))
-        row,_,homes,reads = self.run_target(2,[ValueError('HTTP 403')])
+        row,_,homes,reads = self.run_target(2,[ValueError('HTTP 403')]*2)
         self.assertEqual((row.status,homes,reads),('已暂停',1,1))
         row,_,homes,reads = self.run_target(2,[TimeoutError('TIMEOUT')]*4)
         self.assertEqual((row.status,homes,reads),('已暂停',4,4))
+
+    def test_restart_only_on_empty(self):
+        for n,issue in enumerate([{},dict(items=[],range=[1,1,1])],1):
+            page=dict(items=[self.product(n)],range=[1,1,1])
+            with patch.object(c,'reconnect_store') as restart:
+                row,cp,_,reads=self.run_target(n,[issue,page])
+                self.assertEqual((row.status,reads,cp['restarts']),('完成',2,1))
+                self.assertTrue(restart.call_args.args[-1])
+        with patch.object(c,'reconnect_store') as restart:
+            row,_,_,_=self.run_target(4,[ValueError('HTTP 403 真人验证')])
+            self.assertEqual(row.status,'已暂停')
+            restart.assert_not_called()
 
     def test_target_stops_empty_batches(self):
         self.capture([self.product(1)])
@@ -136,7 +160,7 @@ class MonitorTest(unittest.TestCase):
 
     def test_target_search_without_range_uses_category(self):
         page = dict(items=[self.product(5)],range=[1,1,1])
-        row,cp,_,reads = self.run_target(1,[{},page])
+        row,cp,_,reads = self.run_target(1,[dict(items=[self.product(5)]),page])
         self.assertEqual((row.status,reads,cp['index']),('完成',2,1))
 
     def test_sparse_page_retries_then_saves_observations(self):
@@ -169,6 +193,7 @@ class MonitorTest(unittest.TestCase):
             c.reconnect_store('s','session',tab,True)
         self.assertEqual([x.args[:4] for x in command.call_args_list],
                          [('store','close','--id','s'),('store','open','--id','s')])
+        self.assertFalse(command.call_args_list[0].kwargs["json_result"])
         self.assertIsNone(tab.target)
 
     def test_cli_error_after_long_metadata(self):

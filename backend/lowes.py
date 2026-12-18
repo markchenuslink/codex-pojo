@@ -9,11 +9,13 @@ import sqlite3
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime
+from datetime import datetime,timedelta
+from backend.collection_limits import Duration, ScheduleLimits, reviewed
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, APIRouter, Depends
+from backend import market_scope as scope
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from backend.ziniao_client import cli, nested, access_blocked, ZiniaoFailure
@@ -30,17 +32,35 @@ ROOTS = [('全类目',CATEGORY)] + [
     (f'{w} 英寸',f'{CATEGORY.rsplit("/",1)[0]}/{w}-in/4294684461-{key}') for w,key in WIDTHS.items()]
 
 
-def page_url(root,page,newest):
-    params = [f'offset={(page-1)*24}'] if page>1 else []
-    if newest: params.append('sortMethod=sortBy_newestArrivals')
-    return root + ('?'+'&'.join(params) if params else '')
-SCRIPT = base64.b64encode(Path(__file__).with_name('lowes_listing.js').read_bytes()).decode()
+def page_url(root,page):
+    if page==1: return root
+    return root+('&' if '?' in root else '?')+f'offset={(page-1)*24}'
+
+
+SCRIPT = Path(__file__).with_name('lowes_listing.js').read_bytes()
 guard = threading.Lock()
+
+def mutex():
+    if scope.hd():
+        from backend import competitors
+        return competitors.lock
+    return guard
+
+def store_info():
+    if scope.hd(): return store_cleanup.HD,'Homedepot-D28(+D59)-IDM'
+    return STORE,NAME
+
+
+def source(db):
+    active=scope.current.get()
+    if not active: return CATEGORY
+    return db.execute('SELECT url FROM source WHERE id=1').fetchone()[0] or active.search
 
 
 @contextmanager
 def database():
-    db = sqlite3.connect(DB, timeout=10)
+    active=scope.current.get()
+    db = sqlite3.connect(active.path if active else DB, timeout=10)
     db.row_factory = sqlite3.Row
     try:
         with db:
@@ -60,8 +80,13 @@ def init():
         CREATE TABLE IF NOT EXISTS plan(id INTEGER PRIMARY KEY, at TEXT, pages INTEGER, last TEXT);
         INSERT OR IGNORE INTO plan(id,at,pages,last) VALUES(1,'',1,'');
         """)
+        if scope.hd() and 'quality' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
+            db.execute('ALTER TABLE jobs ADD COLUMN quality TEXT')
         for table in ('jobs','plan'):
             columns = {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}
+            for field,default in [('max_minutes',0),('max_runs',0),('interval_minutes',2),('runs',1),('deadline',0)]:
+                if field not in columns:
+                    db.execute(f'ALTER TABLE {table} ADD COLUMN {field} INTEGER DEFAULT {default}')
             if 'quantity' not in columns:
                 db.execute(f'ALTER TABLE {table} ADD COLUMN quantity INTEGER')
             if 'daily' not in columns:
@@ -74,6 +99,13 @@ def init():
         if 'branch' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
             db.execute('ALTER TABLE jobs ADD COLUMN branch INTEGER DEFAULT 0')
             db.execute('ALTER TABLE jobs ADD COLUMN cursor_page INTEGER')
+        if 'cursor_url' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
+            db.execute('ALTER TABLE jobs ADD COLUMN cursor_url TEXT')
+        fields={r['name'] for r in db.execute('PRAGMA table_info(jobs)')}
+        if 'next_round' not in fields:
+            db.execute("ALTER TABLE jobs ADD COLUMN next_round TEXT DEFAULT ''")
+        if 'plan_day' not in fields:
+            db.execute("ALTER TABLE jobs ADD COLUMN plan_day TEXT DEFAULT ''")
         watch.init(db)
         db.execute("UPDATE jobs SET state='已暂停' WHERE state='暂停中'")
         db.execute("UPDATE jobs SET state='待续采',message='等待从断点恢复' WHERE state='采集中'")
@@ -90,13 +122,13 @@ def paused(job):
         return db.execute('SELECT state FROM jobs WHERE id=?',(job,)).fetchone()[0] != '采集中'
 
 
-def save(job, page, rows, cursor=None):
+def save(job, page, rows, cursor=None, link=None):
     with database() as db:
         db.executemany('INSERT OR REPLACE INTO observations VALUES(?,?,?)',
                        [(job,r['id'],json.dumps(r,ensure_ascii=False)) for r in rows])
         if cursor:
-            db.execute("UPDATE jobs SET done=?,branch=?,cursor_page=?,message=? WHERE id=?",
-                       (page,*cursor,job))
+            db.execute("UPDATE jobs SET done=?,branch=?,cursor_page=?,message=?,cursor_url=? WHERE id=?",
+                       (page,*cursor,link,job))
         else:
             db.execute("UPDATE jobs SET done=?,message='' WHERE id=?",(page,job))
 
@@ -107,25 +139,39 @@ def today_ids(db, day):
 
 
 def listing(job,args,target,url,page,seen,remaining):
+    script=base64.b64encode(SCRIPT.replace(b'/*requested*/0',str((page-1)*24).encode())).decode()
     for retry in range(3):
         if paused(job): return None,target
         try:
-            dest = ('--target-id',target) if target else ('--new-page',)
-            visit = cli('page','visit',*args,*dest,'--url',url,'--wait-until','domcontentloaded',
-                        '--timeout','45000',json_result=target is None)
-            if target is None:
-                target = nested(visit,'targetId')
-            for probe in range(7):
+            # Keep the site's client-side sort state between adjacent pages.
+            if not target or page==1 or retry:
+                dest = ('--target-id',target) if target else ('--new-page',)
+                visit = cli('page','visit',*args,*dest,'--url',url,'--wait-until','domcontentloaded',
+                            '--timeout','45000',json_result=target is None)
+                if target is None:
+                    target = nested(visit,'targetId')
+            # A resumed sort may reset the page to 1. Allow extra probes only
+            # for distinct forward hops through the site's pagination window.
+            probes=10
+            furthest=0
+            while probes:
+                probes-=1
                 if paused(job): return None,target
                 time.sleep(2)
-                result = nested(cli('page','exec',*args,'--target-id',target,'--base64',SCRIPT),'result')
+                result = nested(cli('page','exec',*args,'--target-id',target,'--base64',script),'result')
                 if not isinstance(result,dict): raise ValueError('页面未就绪')
                 if result.get('error'): raise ValueError(result['error'])
                 if result.get('root',url.split('?')[0])!=url.split('?')[0]:
                     raise ValueError('返回类目与目标分区不符')
-                if 'sortBy_newestArrivals' in url and result.get('newest') is False:
-                    if not probe: continue
-                    raise ValueError('最新上架排序未生效')
+                if urlsplit(url).path=='/search' and result.get('term')!=parse_qs(urlsplit(url).query).get('searchTerm',[''])[0]:
+                    raise ValueError('搜索词与目标类目不一致')
+                if result.get('popular') is not True:
+                    hop=result.get('turnTo') or 0
+                    if furthest<hop<=(page-1)*24 and hop%24==0:
+                        furthest=hop
+                        probes=max(probes,8)
+                    if probes: continue
+                    raise ValueError(f"第 {page} 页 · {result.get('waiting','Most Popular 未确认或列表仍在刷新')}，已保留断点")
                 if result.get('offset') != (page-1)*24: raise ValueError('分页位置不符')
                 fresh = {r['id'] for r in result['rows']} - seen
                 if len(fresh)>=remaining or (result.get('cards',len(result['rows']))>=24 and
@@ -149,6 +195,7 @@ def collect(job, quantity, daily=False, attempt=0):
     try:
         with database() as db:
             task = db.execute('SELECT * FROM jobs WHERE id=?',(job,)).fetchone()
+            root_url=source(db)
             day = task['started'][:10]
             own = {r[0] for r in db.execute('SELECT pid FROM observations WHERE job=?',(job,))}
             seen = today_ids(db,day) if daily else own.copy()
@@ -160,64 +207,87 @@ def collect(job, quantity, daily=False, attempt=0):
         if remaining<=0:
             state(job,'完成','今日已达目标，无需重复采集')
             return
+        store,name=store_info()
         session = nested(cli('session','start','--agent','codex','--model','gpt-6',
-                             '--summary','Lowe’s 浴室柜买家页采集'),'cli_session_id')
+                             '--summary',name+' '+scope.category()+' 买家页采集'),'cli_session_id')
         store_cleanup.barrier()
-        cli('store','open','--id',STORE,'--expected-name',NAME,'--session',session,
+        cli('store','open','--id',store,'--expected-name',name,'--session',session,
             '--request-timeout','90s',json_result=False)
-        store_cleanup.remember(STORE)
-        args = ('--store-id',STORE,'--session',session)
+        store_cleanup.remember(store)
+        args = ('--store-id',store,'--session',session)
         target = None
-        newest=bool(task['only_new'])
-        roots=ROOTS if newest else ROOTS[:1]
+        only_new=bool(task['only_new'])
+        roots=ROOTS if only_new or task['next_round'] else ROOTS[:1]
+        if scope.current.get(): roots=[(scope.category(),root_url)]
+        if scope.hd():
+            from backend import competitors
+            from types import SimpleNamespace
+            target=competitors.CaptureTab(SimpleNamespace())
         branch=task['branch']
-        # Old top-seller offsets cannot be carried over to New Arrivals.
-        page=task['cursor_page'] or (1 if newest and not own else max(1,task['done']))
+        page=task['cursor_page'] or (1 if only_new and not own else max(1,task['done']))
         scanned=task['done']
         visited = set()
         stale=0
         while remaining>0:
+            if task['deadline'] and time.time()>=task['deadline']:
+                schedule_next(job,task,'已到单次时长上限')
+                return
             label,root=roots[branch]
-            url=page_url(root,page,newest)
+            url=page_url(root,page)
             if paused(job): return
             if daily and str(datetime.now().date())!=day:
                 raise ValueError('已跨日，停止本次采集')
-            result,target=listing(job,args,target,url,page,seen,remaining)
+            if scope.hd():
+                result=scope.hd_listing(job,root,page,seen,remaining,store,session,target)
+            else:
+                result,target=listing(job,args,target,url,page,seen,remaining)
             if result is None: return
             rows = result['rows']
             if not rows: raise ValueError('未读到商品，请检查买家页是否加载完成')
             fingerprint = frozenset(r['id'] for r in rows)
             repeated=(branch,fingerprint) in visited
+            if repeated and not scope.hd() and result.get('clicked'):
+                raise ValueError(f'第 {page} 页商品列表未切换，已保留断点')
             visited.add((branch,fingerprint))
             if paused(job): return
             if daily and str(datetime.now().date())!=day:
                 raise ValueError('已跨日，停止本次采集')
-            unique = {r['id']:r for r in rows if r['id'] not in seen}
+            unique = {r['id']:r for r in rows if r['id'] not in seen and reviewed(r)}
             batch = list(unique.values())[:remaining]
             seen.update(r['id'] for r in batch)
             remaining -= len(batch)
             scanned+=1
             stale=0 if batch else stale+1
             link=result.get('next')
-            if link and (link.split('?')[0]!=root or parse_qs(urlsplit(link).query).get('offset')!=[str(page*24)]):
+            if not scope.hd() and link and (link.split('?')[0]!=root.split('?')[0] or parse_qs(urlsplit(link).query).get('offset')!=[str(page*24)]):
                 save(job,scanned,batch,(branch,page,'分页异常'))
-                raise ValueError('下一页超出浴室柜类目，已停止')
+                raise ValueError('下一页超出当前类目，已停止')
             advance = bool(link or result.get('last',0)>=page*24 or (result.get('total') or 0)>page*24)
             # When lazy loading hides pagination, probe only the adjacent page
             # inside the confirmed 25-page window, checking the returned offset.
-            if newest and page<25 and result.get('cards',0)>=24 and not result.get('last') and not result.get('total'):
+            if not scope.hd() and only_new and page<25 and result.get('cards',0)>=24 and not result.get('last') and not result.get('total'):
                 advance=True
             next_branch,next_page=branch,page+1
-            if repeated or not advance or page>=25 or (newest and stale>=4):
+            if repeated or not advance or page>=(29 if scope.hd() else 25) or (only_new and stale>=4 and branch+1<len(roots)):
                 next_branch,next_page=branch+1,1
                 stale=0
             exhausted=next_branch>=len(roots)
             progress=f'{label} · 第 {page} 页 · 识别 {len(rows)} 件 · 跳过 {len(rows)-len(batch)} 件 · 新增 {len(batch)} 件'
+            if not scope.hd(): progress+=' · Most Popular 已确认'
             if result.get('filled'): progress+=f" · 清单补齐 {result['filled']} 件"
-            save(job,scanned,batch,(branch if exhausted else next_branch,page if exhausted else next_page,progress))
+            cursor=link
+            if scope.hd() and only_new and len(unique)>len(batch):
+                # A target reached mid-page must not discard the remaining unseen IDs.
+                next_page=page
+                with database() as db:
+                    cursor=db.execute('SELECT cursor_url FROM jobs WHERE id=?',(job,)).fetchone()[0] or root
+            elif scope.hd() and exhausted:
+                with database() as db:
+                    cursor=db.execute('SELECT cursor_url FROM jobs WHERE id=?',(job,)).fetchone()[0] or root
+            save(job,scanned,batch,(branch if exhausted else next_branch,page if exhausted else next_page,progress),cursor)
             if not remaining: break
             if exhausted:
-                state(job,'不完整',f'可用分页已扫描，已达 {quantity-remaining}/{quantity}')
+                schedule_next(job,task,'本轮完成',True)
                 return
             branch,page=next_branch,next_page
         state(job,'完成','')
@@ -233,6 +303,9 @@ def collect(job, quantity, daily=False, attempt=0):
             if not paused(job):
                 return collect(job,quantity,daily,1)
             return
+        if scope.hd() and access_blocked(str(exc)):
+            state(job,'已暂停','访问受限，保留当前页断点 · '+str(exc)[:240])
+            return
         state(job,'中断',str(exc)[:280] if isinstance(exc,ValueError) else '紫鸟请求失败，请检查客户端和买家页面')
     finally:
         try:
@@ -241,32 +314,61 @@ def collect(job, quantity, daily=False, attempt=0):
                     db.execute("UPDATE jobs SET state='已暂停' WHERE id=? AND state='暂停中'",(job,))
             if session: cli('session','end',session,timeout=30,json_result=False)
         finally:
-            if not attempt: guard.release()
+            if not attempt: mutex().release()
 
 
-class Run(BaseModel):
+def schedule_next(job,task,message,reset=False):
+    with database() as db:
+        task=db.execute('SELECT * FROM jobs WHERE id=?',(job,)).fetchone()
+    planned=bool(task['plan_day'])
+    due=datetime.now()+timedelta(minutes=task['interval_minutes'])
+    limited=planned and task['max_runs'] and task['runs']>=task['max_runs']
+    status='今日次数已满' if limited else '等待补采' if planned or (reset and not task['max_minutes']) else '已暂停'
+    with database() as db:
+        extra=',branch=0,cursor_page=1,cursor_url=NULL' if reset else ''
+        db.execute(f"UPDATE jobs SET state=?,message=?,next_round=?{extra} WHERE id=? AND state='采集中'",
+                   (status,message,due.isoformat(timespec='seconds'),job))
+
+
+class Run(Duration):
     quantity: int = Field(ge=1,le=100000)
     daily: bool = False
     only_new: bool = False
 
 
-class Plan(Run):
+class Plan(Run,ScheduleLimits):
     at: str = Field(pattern=r'^(?:[01]\d|2[0-3]):[0-5]\d$|^$')
 
 
-def start(quantity, daily=False, day=None, only_new=False):
+def start(quantity, daily=False, day=None, only_new=False, max_minutes=0):
     if daily and only_new: raise HTTPException(400,'新品任务请按本次新增数量执行')
-    if not guard.acquire(False): raise HTTPException(409,'Lowe’s 已有采集任务')
+    if not mutex().acquire(False): raise HTTPException(409,'当前店铺已有采集任务')
     try:
         with database() as db:
+            previous=None
+            if scope.hd() and only_new:
+                previous=db.execute("SELECT cursor_page,cursor_url FROM jobs WHERE only_new=1 AND started>=? AND state!='入口已变更' AND cursor_url IS NOT NULL ORDER BY id DESC LIMIT 1",
+                                    (str(datetime.now().date()),)).fetchone()
+                if previous and urlsplit(previous['cursor_url'])._replace(query='').geturl()!=source(db):
+                    previous=None
             if day:
                 db.execute('UPDATE plan SET last=? WHERE id=1',(day,))
             job = db.execute("INSERT INTO jobs(started,quantity,daily,only_new,state) VALUES(?,?,?,?,'采集中')",
                              (datetime.now().isoformat(timespec='seconds'),quantity,daily,only_new)).lastrowid
-        threading.Thread(target=collect,args=(job,quantity,daily),daemon=True).start()
+            if day:
+                config=db.execute('SELECT * FROM plan WHERE id=1').fetchone()
+                max_minutes=config['max_minutes']
+                db.execute('UPDATE jobs SET plan_day=?,max_runs=?,interval_minutes=? WHERE id=?',
+                           (day,config['max_runs'],config['interval_minutes'],job))
+            db.execute('UPDATE jobs SET max_minutes=?,deadline=? WHERE id=?',
+                       (max_minutes,time.time()+60*max_minutes if max_minutes else 0,job))
+            if previous:
+                db.execute('UPDATE jobs SET cursor_page=?,cursor_url=? WHERE id=?',
+                           (previous['cursor_page'],previous['cursor_url'],job))
+        threading.Thread(target=scope.worker(collect),args=(job,quantity,daily),daemon=True).start()
         return {'id':job}
     except Exception:
-        guard.release()
+        mutex().release()
         raise
 
 
@@ -274,11 +376,12 @@ def tick():
     now = datetime.now()
     with database() as db:
         plan = db.execute('SELECT * FROM plan').fetchone()
-        pending = db.execute("SELECT id FROM jobs WHERE state='待续采' LIMIT 1").fetchone()
-    if pending and not guard.locked():
-        resume(pending[0])
+        db.execute("UPDATE jobs SET state='不完整',message='当日计划已跨日' WHERE state IN ('等待补采','待续采') AND ((daily=1 AND substr(started,1,10)<>?) OR (plan_day<>'' AND plan_day<>?))",(str(now.date()),str(now.date())))
+        pending=db.execute("SELECT id FROM jobs WHERE state='待续采' OR (state='等待补采' AND next_round<=?) ORDER BY next_round,id LIMIT 1",(now.isoformat(),)).fetchone()
+    if pending and not mutex().locked():
+        restart_job(pending[0],True)
         return
-    if watch.tick(database,guard): return
+    if watch.tick(database,mutex()): return
     if plan['at'] and now.strftime('%H:%M')>=plan['at'] and plan['last']!=str(now.date()):
         try: start(plan['quantity'],bool(plan['daily']),str(now.date()),bool(plan['only_new']))
         except HTTPException as e:
@@ -292,7 +395,9 @@ async def lifespan(app):
     async def scheduler():
         while True:
             await asyncio.sleep(15)
-            try: await asyncio.to_thread(tick)
+            try:
+                await asyncio.to_thread(tick)
+                await asyncio.to_thread(scope.scheduled,'lowes')
             except Exception: logging.exception('Lowe’s 调度失败')
     task = asyncio.create_task(scheduler())
     yield
@@ -304,44 +409,70 @@ app.add_middleware(CORSMiddleware,allow_origins=['http://127.0.0.1:5173','http:/
                    allow_methods=['GET','POST','PUT'],allow_headers=['Content-Type'])
 
 
-@app.post('/jobs')
+routes=APIRouter()
+
+
+@routes.post('/jobs')
 def launch(req:Run):
-    return start(req.quantity,req.daily,only_new=req.only_new)
+    return start(req.quantity,req.daily,only_new=req.only_new,max_minutes=req.max_minutes)
 
 
-@app.post('/jobs/{job}/resume')
+@routes.post('/jobs/{job}/resume')
 def resume(job:int):
-    if not guard.acquire(False): raise HTTPException(409,'店铺有任务执行中')
+    return restart_job(job,False)
+
+
+def restart_job(job,automatic):
+    if not mutex().acquire(False): raise HTTPException(409,'店铺有任务执行中')
     try:
         with database() as db:
             row=db.execute('SELECT * FROM jobs WHERE id=?',(job,)).fetchone()
-            if not row or not row['quantity'] or row['state'] not in ('中断','不完整','已暂停','待续采'):
+            allowed=('等待补采','待续采') if automatic else ('中断','不完整','已暂停','待续采')
+            if not row or not row['quantity'] or row['state'] not in allowed:
                 raise HTTPException(409,'此任务不可续采')
+            if row['plan_day'] and row['max_runs'] and row['runs']>=row['max_runs'] and not automatic:
+                raise HTTPException(409,'今日计划启动次数已满')
             if row['daily'] and row['started'][:10]!=str(datetime.now().date()):
                 raise HTTPException(409,'今日累计任务已跨日，请新建')
-            db.execute("UPDATE jobs SET state='采集中',message='正在恢复断点' WHERE id=?",(job,))
-        threading.Thread(target=collect,args=(job,row['quantity'],row['daily']),daemon=True).start()
+            if automatic and row['plan_day'] and row['max_runs'] and row['runs']>=row['max_runs']:
+                db.execute("UPDATE jobs SET state='今日次数已满' WHERE id=?",(job,))
+                mutex().release()
+                return {'id':job}
+            db.execute("UPDATE jobs SET runs=runs+1,deadline=? WHERE id=?",
+                       (time.time()+row['max_minutes']*60 if row['max_minutes'] else 0,job))
+            if not db.execute("UPDATE jobs SET state='采集中',message='正在恢复断点' WHERE id=? AND state=?",(job,row['state'])).rowcount:
+                raise HTTPException(409,'任务状态已变化')
+        threading.Thread(target=scope.worker(collect),args=(job,row['quantity'],row['daily']),daemon=True).start()
         return {'id':job}
     except Exception:
-        guard.release()
+        mutex().release()
         raise
 
 
-@app.post('/jobs/{job}/pause')
+@routes.post('/jobs/{job}/pause')
 def pause(job:int):
     with database() as db:
+        if db.execute("UPDATE jobs SET state='已暂停',message='手动暂停' WHERE state IN ('等待补采','待续采') AND id=?",(job,)).rowcount:
+            return
         if not db.execute("UPDATE jobs SET state='暂停中' WHERE id=? AND state='采集中'",(job,)).rowcount:
             raise HTTPException(409,'任务已结束')
 
 
-@app.put('/plan')
+@routes.put('/plan')
 def plan(req:Plan):
     if req.daily and req.only_new: raise HTTPException(400,'新品任务请按本次新增数量执行')
     with database() as db:
-        db.execute('UPDATE plan SET at=?,quantity=?,daily=?,only_new=? WHERE id=1',(req.at,req.quantity,req.daily,req.only_new))
+        if not req.at:
+            db.execute("UPDATE jobs SET state='已暂停',message='计划已停用' WHERE plan_day<>'' AND state IN ('待续采','等待补采')")
+            db.execute("UPDATE jobs SET plan_day='' WHERE plan_day<>'' AND state='已暂停'")
+        db.execute('UPDATE plan SET at=?,quantity=?,daily=?,only_new=?,max_minutes=?,max_runs=?,interval_minutes=? WHERE id=1',
+                   (req.at,req.quantity,req.daily,req.only_new,req.max_minutes,req.max_runs,req.interval_minutes))
+        if req.at:
+            db.execute("UPDATE jobs SET max_minutes=?,max_runs=?,interval_minutes=? WHERE plan_day=? AND state IN ('采集中','等待补采','待续采')",
+                       (req.max_minutes,req.max_runs,req.interval_minutes,str(datetime.now().date())))
 
 
-@app.put('/picks/{pid}')
+@routes.put('/picks/{pid}')
 def pick(pid:str, selected:bool):
     with database() as db:
         if not db.execute('SELECT 1 FROM observations WHERE pid=?',(pid,)).fetchone():
@@ -349,14 +480,14 @@ def pick(pid:str, selected:bool):
         db.execute('INSERT OR IGNORE INTO picks VALUES(?)' if selected else 'DELETE FROM picks WHERE pid=?',(pid,))
 
 
-@app.get('/status')
+@routes.get('/status')
 def status():
     with database() as db:
-        return dict(plan=dict(db.execute('SELECT * FROM plan').fetchone()),
+        return dict(collection_limits=True,category=scope.category(),entry=source(db),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
                     watch=dict(db.execute('SELECT running,queued,message FROM watch_config').fetchone()),
                     watching=[r[0] for r in db.execute('SELECT pid FROM watchlist')],
                     today=len(today_ids(db,str(datetime.now().date()))),
-                    jobs=[dict(r) for r in db.execute("""SELECT j.*,
+                    jobs=[dict(r,quality=json.loads(r['quality'] or 'null')) if scope.hd() else dict(r) for r in db.execute("""SELECT j.*,
                       (SELECT count(*) FROM observations WHERE job=j.id) AS count
                       FROM jobs j ORDER BY id DESC LIMIT 50""")],
                     count=db.execute('SELECT count(DISTINCT pid) FROM observations').fetchone()[0],
@@ -364,7 +495,7 @@ def status():
                     bookmarks=db.execute('SELECT count(*) FROM picks').fetchone()[0])
 
 
-@app.get('/selection')
+@routes.get('/selection')
 def selection_report():
     from backend import lowes_selection as selection
     try:
@@ -377,30 +508,30 @@ def selection_report():
         market=selection.Market(selection.catalog(db),stock)
         for item in focus['items']:
             sample=item['samples'][0] if item['samples'] else item
-            item['market']=market.evaluate(item,rules,sample.get('price'))
-        return dict(items=focus['items'],rules=focus['rules'],stock=len(stock),
+            item['market']=market.evaluate(item,rules,sample)
+        return dict(peer_metrics=True,items=focus['items'],rules=focus['rules'],stock=len(stock),
                     library=selection.library(db,stock))
 
 
-@app.get('/watch')
+@routes.get('/watch')
 def watch_status():
     with database() as db: return watch.report(db)
 
 
-@app.put('/watch/rules')
+@routes.put('/watch/rules')
 def watch_rules(req:watch.Rules):
     with database() as db:
         db.execute('UPDATE watch_config SET rules=?',(req.model_dump_json(),))
 
 
-@app.put('/watch/member/{pid}')
+@routes.put('/watch/member/{pid}')
 def watch_member(pid:str, selected:bool):
     with database() as db:
         if selected: watch.add(db,pid)
         else: db.execute('DELETE FROM watchlist WHERE pid=?',(pid,))
 
 
-@app.post('/watch/fill')
+@routes.post('/watch/fill')
 def fill(limit:int=100):
     if not 1<=limit<=500: raise HTTPException(400,'范围为 1 至 500 件')
     candidates = [p for p in items() if watch.valid(p) and not p['picked']]
@@ -419,21 +550,21 @@ def fill(limit:int=100):
         return {'added':added}
 
 
-@app.post('/watch/run')
+@routes.post('/watch/run')
 def run_watch():
     with database() as db:
         if not db.execute('UPDATE watch_config SET queued=1 WHERE running=0 AND queued=0').rowcount:
             raise HTTPException(409,'已在排队或监测中')
-    watch.tick(database,guard)
+    watch.tick(database,mutex())
 
 
-@app.post('/watch/stop')
+@routes.post('/watch/stop')
 def stop_watch():
     with database() as db:
         db.execute("UPDATE watch_config SET queued=0,running=CASE WHEN running=1 THEN 2 ELSE running END,message='已请求停止'")
 
 
-@app.get('/items')
+@routes.get('/items')
 def items(job:int=0):
     with database() as db:
         records=db.execute("""WITH latest AS (SELECT pid,max(job) AS job FROM observations
@@ -449,3 +580,26 @@ def items(job:int=0):
             delta={k:item[k]-prev[k] if item.get(k) is not None and prev.get(k) is not None else None for k in ('reviews','price')}
             out.append(dict(item,started=r['started'],picked=bool(r['picked']),delta=delta))
         return out
+
+
+class Entry(BaseModel):
+    url: str = Field('',max_length=1500)
+
+
+@routes.put('/entry')
+def save_entry(req:Entry):
+    active=scope.current.get()
+    if not active: raise HTTPException(400,'浴室柜沿用原有类目入口')
+    url=req.url.strip()
+    if url==active.search: url=''
+    active.validate(url)
+    with database() as db:
+        if db.execute("SELECT 1 FROM jobs WHERE state IN ('采集中','暂停中','待续采','等待补采')").fetchone():
+            raise HTTPException(409,'请先等待当前采集结束')
+        if (url or active.search)!=source(db):
+            db.execute("UPDATE jobs SET state='入口已变更' WHERE state IN ('已暂停','中断','不完整')")
+            db.execute('UPDATE source SET url=? WHERE id=1',(url,))
+
+
+app.include_router(routes)
+app.include_router(routes,prefix='/categories',dependencies=[Depends(scope.dependency('lowes'))])

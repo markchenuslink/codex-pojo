@@ -51,11 +51,11 @@ class RecoveryTest(unittest.TestCase):
             if args[:2] == ('page', 'visit'):
                 state['opened'] = True
                 state['url'] = args[args.index('--url') + 1]
-                if state['url'] == second and state['fail']: raise ValueError('session_dependency_unavailable')
+                if state['url'] == c.popular_url(second) and state['fail']: raise ValueError('session_dependency_unavailable')
             if args[:2] == ('page', 'exec'):
                 if args[-1] == c.base64.b64encode(c.NAVIGATION.encode()).decode():
                     return {'result':{'url':state['url'],'status':200}}
-                first = state['url'] == base
+                first = state['url'] == c.popular_url(base)
                 return {'result': {'range': [1, 1, 2] if first else [2, 2, 2], 'next': second if first else None,
                                    'items': [{'product_id': ('changed' if state['changed'] else 'a') if first else 'b', 'position': 1}]}}
             return {}

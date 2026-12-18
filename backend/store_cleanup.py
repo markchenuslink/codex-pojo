@@ -19,23 +19,26 @@ enabled = False
 def activity(root):
     active = set()
     waiting = False
-    for name,store in [('data.db',HD),('lowes.db',LOWES)]:
+    stores=[('data.db',HD),('lowes.db',LOWES)]
+    stores.extend((p, HD if p.name.startswith('hd-') else LOWES)
+                  for p in (root/'market_categories').glob('*.db'))
+    for name,store in stores:
         path = root / name
         if not path.exists():
             continue
         with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
-            if store == HD:
+            if name=='data.db':
                 if db.execute("SELECT 1 FROM competitor_captures WHERE status IN ('运行中','暂停中') LIMIT 1").fetchone():
                     active.add(HD)
                 if db.execute("SELECT 1 FROM competitor_focus_plans WHERE queued=1").fetchone():
                     waiting = True
             else:
                 if db.execute("SELECT 1 FROM jobs WHERE state IN ('采集中','暂停中') LIMIT 1").fetchone():
-                    active.add(LOWES)
+                    active.add(store)
                 if db.execute("SELECT 1 FROM jobs WHERE state='待续采'").fetchone():
                     waiting = True
                 watch = db.execute('SELECT running,queued FROM watch_config WHERE id=1').fetchone()
-                if watch and watch[0]: active.add(LOWES)
+                if watch and watch[0]: active.add(store)
                 if watch and watch[1]: waiting = True
     return active,waiting
 

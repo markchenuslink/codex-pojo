@@ -1,0 +1,194 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import ListingCopy from './ListingCopy.vue'
+import { ElMessage } from 'element-plus'
+
+const props=defineProps<{post:(path:string,body:any,download?:boolean)=>Promise<any>,payload:(r:any)=>any,column:(i:number)=>string}>()
+const open=ref(false), rows=ref<any[]>([]), index=ref(0), name=ref(''), search=ref(''), mode=ref('全部')
+const active=computed(()=>rows.value[index.value])
+const approved=computed(()=>rows.value.filter(x=>x.checked).length)
+const saving=ref(false)
+const value=(r:any,f:any)=>String(r.changes[f.i]??f.value??'')
+const missing=(r:any,f:any)=>!value(r,f).trim()&&f.source!=='导出时嵌入首图'
+function problem(r:any,f:any){
+ const s=value(r,f)
+ if(s.length>f.limit)return '超出字符上限'
+ if(f.role==='title'&&!s.trim())return '标题必填'
+ if(f.label==='Drain Pipe'&&r.item.category==='Bathroom Vanities'&&!['Y','N','N/A'].includes(s))return '请填 Y、N 或 N/A'
+ return ''
+}
+function issues(r:any){return r.fields.filter((f:any)=>problem(r,f)).length}
+const fields=computed(()=>active.value?.fields.filter((f:any)=>{
+ const r=active.value
+ if(!f.label.toLowerCase().includes(search.value.toLowerCase().trim()))return false
+ if(mode.value==='缺项')return missing(r,f)
+ if(mode.value==='文案')return f.role
+ if(mode.value==='已修改')return f.i in r.changes
+ return true
+})||[])
+function update(r:any,f:any,v?:string){
+ if(v===undefined)delete r.changes[f.i]
+ else r.changes[f.i]=v
+ r.checked=false
+}
+function go(i:number){
+ index.value=i;mode.value='全部';search.value=''
+ if(!active.value.loaded&&!active.value.loading)identify(active.value)
+ else if(active.value.loaded&&active.value.next>=0&&!active.value.scanning&&!active.value.checked&&!active.value.paused)void scan(active.value)
+}
+function start(items:any[],template:string){
+ name.value=template
+ rows.value=items.map(item=>{
+  const body=props.payload(item)
+  const id=body.template_id||'builtin'
+  item.reviewChanges??={}
+  item.reviewChanges[id]??={}
+  item.copyVersions??={}
+  item.copyVersions[id]??=[]
+  return {item,body,versions:item.copyVersions[id],changes:item.reviewChanges[id],fields:[],checked:false,lines:[],matches:[],read:0}
+ })
+ open.value=true
+ go(0)
+}
+defineExpose({start})
+async function identify(r:any){
+ r.loading=true;r.error=''
+ try{
+  const {data}=await props.post('review/identify',r.body)
+  const {versions=[],...report}=data
+  Object.assign(r,report,{loaded:true})
+  if(data.automatic){
+   r.versions=[...versions,...r.item.copyVersions[r.body.template_id||'builtin']]
+   r.next=-1
+   if(r.read<r.images.length)r.scanError='部分图片未能读取，请对照原图。'
+   return
+  }
+  r.next=Math.floor((r.images.length-1)/6)*6
+  if(r.images.length)void scan(r)
+ }catch{r.error='识别失败，请检查服务或重新导入该商品'}
+ finally{r.loading=false}
+}
+async function scan(r:any){
+ r.scanning=true
+ const start=r.next
+ try{
+  const {data}=await props.post('review/ocr?start='+start,r.body)
+  r.lines.push(...data.lines);r.matches.push(...data.matches)
+  r.read+=data.read
+  r.next=start-6
+  if(data.read<Math.min(6,r.images.length-start))r.scanError='部分图片无法读取，请对照原图。'
+ }catch{r.scanError='OCR 暂不可用，请对照原图。'}
+ finally{r.scanning=false}
+ if(r.next>=0&&!r.paused&&open.value&&active.value===r&&!r.checked&&r.next!==start)void scan(r)
+}
+function apply(r:any,m:any){
+ const f=r.fields.find((x:any)=>x.label===m.label)
+ if(!f)return ElMessage.info('当前模板没有对应表头')
+ update(r,f,m.value);mode.value='全部';search.value=m.label
+}
+function adopt(r:any,values:Record<string,string>){
+ for(const f of r.fields)if(f.role&&values[f.role])update(r,f,values[f.role])
+ mode.value='文案';search.value=''
+}
+function approve(){
+ const r=active.value
+ if(issues(r)){mode.value='全部';search.value='';return ElMessage.warning('请先处理标红的字段')}
+ r.checked=true;r.paused=true
+ const next=rows.value.findIndex(x=>!x.checked)
+ if(next>=0)go(next)
+}
+async function save(){
+ if(approved.value!==rows.value.length)return
+ saving.value=true
+ try{
+  const payload=rows.value.map(r=>({...r.body,checked:r.checked,corrections:r.changes,preview:r.fields.map((f:any)=>f.value)}))
+  const {data}=await props.post('review/export',payload,true)
+  const a=document.createElement('a')
+  a.href=URL.createObjectURL(data);a.download=name.value+'_'+payload.length+'SKU_'+Date.now()+'.xlsx';a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),60000)
+  open.value=false
+ }catch(e:any){
+  let msg='导出失败，请核对审核内容或服务连接'
+  try{const detail=JSON.parse(await e.response.data.text()).detail;if(typeof detail==='string')msg=detail}catch{}
+  ElMessage.error(msg)
+ }finally{saving.value=false}
+}
+</script>
+<template>
+ <el-dialog v-model="open" width="94%" top="4vh" title="AI 生成结果 · 导出前审核" append-to-body destroy-on-close :close-on-click-modal="false">
+  <template v-if="active">
+   <div class="actions">
+    <el-select :model-value="index" @change="go" style="width:270px" filterable>
+     <el-option v-for="(r,i) in rows" :key="r.item.key" :label="(i+1)+' · '+r.item.sku+(r.checked?'  ✓ 已审核':'  待审核')" :value="i"/>
+    </el-select>
+    <b>{{name}}</b><span>已确认 {{approved}} / {{rows.length}}</span>
+    <el-button :disabled="!index" @click="go(index-1)">上一个</el-button><el-button :disabled="index===rows.length-1" @click="go(index+1)">下一个</el-button>
+   </div>
+   <div class="work" v-loading="active.loading" :key="active.item.key">
+    <div v-if="active.error">{{active.error}} <el-button @click="identify(active)">重试</el-button></div>
+    <template v-if="active.loaded">
+     <aside>
+      <b>云仓原标题</b><p>{{active.item.original}}</p>
+      <el-alert v-for="w in active.warnings" :key="w" type="warning" :title="w" :closable="false"/>
+      <p>商品图与详情图 · 点击放大核对</p>
+      <div class="gallery"><div v-for="(url,i) in active.images" :key="url"><el-image :src="url" fit="contain" :preview-src-list="active.images" :initial-index="Number(i)" preview-teleported/><small>{{Number(i)+1}}</small></div></div>
+      <p>图片文字识别 · 已读 {{active.read}} / {{active.images.length}} 张，{{active.automatic?'已完成后台扫描':'自动分组扫描'}}</p>
+      <el-button v-if="active.scanning&&!active.paused" size="small" @click="active.paused=true">暂停识别</el-button>
+      <el-button v-else-if="active.next>=0" size="small" :loading="active.scanning" @click="active.paused=false;scan(active)">继续识别</el-button>
+      <p>{{active.scanError}}</p>
+      <div class="candidate" v-for="m in active.matches" :key="m.image+m.label+m.value">
+       <el-image :src="active.images[m.image]" fit="contain" :preview-src-list="[active.images[m.image]]" preview-teleported/>
+       <span>图 {{m.image+1}} · {{m.label}}<br>{{m.value}}</span>
+       <el-button v-if="!m.value.startsWith('请核对')" link type="primary" @click="apply(active,m)">采用</el-button>
+      </div>
+      <details><summary>OCR 原文 ({{active.lines.length}})</summary><p v-for="l in active.lines" :key="l.image">图 {{l.image+1}} · {{l.text}}</p></details>
+      <details open><summary>云仓卖点与详情</summary><p>{{active.chars}}</p><p>{{active.desc}}</p></details>
+     </aside>
+     <section>
+      <ListingCopy :row="active" :post="post" @adopt="adopt"/>
+      <div class="actions pinned">
+       <el-input placeholder="搜索列名" v-model="search" clearable style="width:150px"/>
+       <el-radio-group v-model="mode" size="small"><el-radio-button v-for="s in ['全部','文案','缺项','已修改']" :key="s" :value="s">{{s}}</el-radio-button></el-radio-group>
+       <span>{{fields.length}} 列</span>
+      </div>
+      <div v-for="f in fields" :key="f.i" class="field" :class="{bad:problem(active,f)}">
+       <div><b>{{column(f.i)}} · {{f.label}}</b><small>{{f.source}}</small></div>
+       <div>
+        <el-input type="textarea" :autosize="{minRows:1,maxRows:8}" :model-value="value(active,f)" @input="(v:string)=>update(active,f,v)" :placeholder="missing(active,f)?'待核对，可留空':f.source"/>
+        <small v-if="f.limit<32767">{{value(active,f).length}} / {{f.limit}}</small>
+        <strong>{{problem(active,f)}}</strong>
+        <el-button link type="primary" v-if="f.i in active.changes" @click="update(active,f)">还原识别值</el-button>
+       </div>
+      </div>
+      <el-empty v-if="!fields.length" description="没有匹配字段"/>
+     </section>
+    </template>
+   </div>
+  </template>
+  <template #footer>
+   <div class="actions" v-if="active">
+    <span style="flex:1;text-align:left">修改自动保存在本机 · {{active.fields.filter((f:any)=>missing(active,f)).length}} 项留空 · {{issues(active)}} 项错误</span>
+    <el-button @click="open=false">稍后继续</el-button>
+    <el-button type="primary" plain :disabled="!active.loaded||active.checked||saving||(active.scanning&&!active.paused)" @click="approve">{{active.checked?'本件已确认':'已核对本件，保留空项'}}</el-button>
+    <el-button type="primary" :loading="saving" :disabled="approved!==rows.length" @click="save">导出 Excel ({{approved}}/{{rows.length}})</el-button>
+   </div>
+  </template>
+ </el-dialog>
+</template>
+<style scoped>
+.actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.actions .el-button{margin:0}
+.work{display:grid;grid-template-columns:34% 1fr;height:62vh;gap:20px;margin-top:15px}
+.work>aside,.work>section{overflow:auto;min-width:0;overflow-wrap:anywhere;padding:0 12px}
+aside{background:#f6f8fc;border-radius:10px;line-height:1.65}
+aside>b{display:block;margin-top:12px}
+.gallery{display:flex;gap:6px;overflow:auto}
+.gallery>div{flex:none;text-align:center}
+.el-image{width:92px;height:90px;cursor:zoom-in}
+.pinned{position:sticky;top:0;background:white;z-index:2;padding:10px 0}
+.field{display:grid;grid-template-columns:33% 1fr;gap:10px;padding:12px 6px;border-bottom:1px solid #e9eef5}
+small{display:block;color:#73849c;margin:4px 0}
+.bad{background:#fff3f2}strong{color:#bc3535}
+.candidate{display:flex;align-items:center;gap:8px;padding:6px;background:white;margin-bottom:6px}.candidate .el-image{width:58px;height:56px;flex:none}.candidate span{flex:1}
+summary{cursor:pointer;color:#355bbe;font-weight:600}
+</style>

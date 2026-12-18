@@ -9,11 +9,12 @@ import shutil
 import subprocess
 import threading
 import time
-from urllib.parse import urlparse, parse_qsl
+from urllib.parse import urlparse, parse_qsl, urlencode
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, HTTPException
+from typing import Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import Integer, String, Text, UniqueConstraint, select, inspect, text, delete
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -47,6 +48,8 @@ class ProcessLock:
             if self.file: self.file.close(); self.file = None
             self.local.release()
             return False
+
+    def locked(self): return self.local.locked()
 
     def release(self):
         if self.file:
@@ -150,9 +153,13 @@ SCRIPT = r'''(() => {
    if (!card || !card.innerText.trim()) continue;
    seen.add(m[1]);
    const text = card.innerText.trim(), rating = text.match(/\((\d(?:\.\d)?)\s*\/\s*([\d,]+)\)/);
-   const price = card.querySelector('#standard-price')?.innerText.replace(/\s/g,'').match(/\$([\d,]+)\.(\d{2})/);
+   // Accept the first standalone currency line only, never a later list price.
+   const standard = card.querySelector('#standard-price')?.innerText.replace(/\s/g,'').match(/\$([\d,]+)\.(\d{2})/);
+   const price = standard || text.slice(text.indexOf('$')).match(/^\$[ \t\n\r]*([\d,]+)\s*\.\s*(\d{2})(?!\d)/);
+   const priceLine = text.split('$',1)[0].split('\n').pop().trim();
+   const validPrice = standard || !priceLine;
    const title = card.querySelector('[data-testid="attribute-product-label"]')?.innerText.trim() || null;
-   items.push({product_id:m[1], url:u.origin+u.pathname, title, brand:card.querySelector('[data-testid="attribute-brandname-inline"]')?.innerText.trim()||null, model:text.match(/Model#\s*([^\n]+)/)?.[1]||null, price:price ? Number((price[1]+'.'+price[2]).replace(/,/g,'')) : null, rating:rating ? Number(rating[1]) : null, reviews:rating ? Number(rating[2].replace(/,/g,'')) : null, sponsored:/\bSponsored\b/i.test(text), text:text.slice(0,3000), image_url:card.querySelector('[data-testid="product-image__wrapper"] img')?.src||null, position:Number(card.getAttribute('clickid')?.match(/ProductPod-_-([0-9]+)-_-/)?.[1])||items.length+1});
+   items.push({priceFallback:!!(!standard && price && validPrice),product_id:m[1], url:u.origin+u.pathname, title, brand:card.querySelector('[data-testid="attribute-brandname-inline"]')?.innerText.trim()||null, model:text.match(/Model#\s*([^\n]+)/)?.[1]||null, price:price && validPrice ? Number((price[1]+'.'+price[2]).replace(/,/g,'')) : null, rating:rating ? Number(rating[1]) : null, reviews:rating ? Number(rating[2].replace(/,/g,'')) : null, sponsored:/\bSponsored\b/i.test(text), text:text.slice(0,3000), image_url:card.querySelector('[data-testid="product-image__wrapper"] img')?.src||null, position:Number(card.getAttribute('clickid')?.match(/ProductPod-_-([0-9]+)-_-/)?.[1])||items.length+1});
  }
  const range = document.body.innerText.match(/Viewing\s+([\d,]+)\s*[-–—]\s*([\d,]+)\s+of\s+([\d,]+)/i);
  const next = document.querySelector('a[aria-label="Skip to Next Page"]');
@@ -245,14 +252,25 @@ def schedule_tick():
             if row.remaining_days == 0: row.enabled = 0
             db.commit()
 
-def schedule_loop():
-    while True:
-        for task in (recover_interrupted,focus.tick,schedule_tick):
+def start_scheduler():
+    # Importing the models (including from tests) must never start a live capture.
+    stop=threading.Event()
+    if os.getenv('HD_NO_SCHEDULER')!='1':
+        threading.Thread(target=schedule_loop,args=(stop,),daemon=True,name='competitor-scheduler').start()
+    return stop
+
+
+def schedule_loop(stop):
+    while not stop.is_set():
+        tasks=(hd_selection.tick,) if os.getenv('HD_UPGRADE_ONLY')=='1' else (recover_interrupted,focus.tick,schedule_tick,hd_selection.tick)
+        tasks=(hd_daily.tick,) if os.getenv('HD_DAILY_ONLY')=='1' else (*tasks,hd_daily.tick,category_tick)
+        for task in tasks:
+            if stop.is_set(): return
             try:
                 task()
             except Exception as exc:
                 logging.warning('采集调度 %s 异常 (%s)', task.__name__,type(exc).__name__)
-        time.sleep(20)
+        stop.wait(20)
 
 def recover_interrupted():
     # The operating system lock proves no other local process owns the browser.
@@ -298,7 +316,8 @@ class ClientAccessRequired(ValueError):
 def client_status():
     try:
         proc = subprocess.run(cli_command() + ['doctor'], capture_output=True, text=True,
-                              encoding='utf-8', errors='replace', timeout=35)
+                              encoding='utf-8', errors='replace', timeout=35,
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
     except subprocess.TimeoutExpired:
         return {'state':'unavailable','message':'紫鸟本机连接检查超时'}
     output = re.sub(r'\x1b\[[0-9;]*m', '', (proc.stdout or '')+'\n'+(proc.stderr or ''))
@@ -394,7 +413,7 @@ def check_navigation(store, session, target, url):
         raise error(f'Home Depot 返回 {reason}，已保留断点。请确认能正常浏览再续采。')
     if code >= 400 and not (code in (404,410) and urlparse(url).path.startswith('/p/')):
         raise ValueError(f'Home Depot 返回 HTTP {code}，已保留断点')
-    if url == VANITY_SEARCH and search_page(result['url']): return
+    if url in (VANITY_SEARCH,popular_url(VANITY_SEARCH)) and search_page(result['url']): return
     actual, expected = urlparse(result['url']), urlparse(url)
     if (actual.hostname not in ('www.homedepot.com','homedepot.com')
         or actual.path.rstrip('/') != expected.path.rstrip('/')
@@ -419,12 +438,31 @@ LISTING_BATCH = r"""(async () => {
  const read = () => """ + SCRIPT + r""";
  const navigation = () => """ + NAVIGATION + r""";
  const url=location.href, items=new Map(), filters=new Set();
+ const sort=[...document.querySelectorAll('select')].find(s=>
+   [...s.options].some(o=>/^most popular$/i.test(o.text.trim())));
+ const requested=new URL(url).searchParams.get('sortby')?.toLowerCase();
+ const labels={toprated:/^(top rated|highest rated|best rated)$/i,mostreviewed:/^most reviewed$/i};
+ const expected=labels[requested] || /^most popular$/i;
+ if((sort || labels[requested]) && !expected.test(sort?.selectedOptions[0]?.text.trim()||'')) return {wrongSort:true};
+ const sortLinks=[];
+ for(const option of [...(sort?.options||[]),...document.querySelectorAll('a[href*="sortby="]')]){
+   const title=(option.text||option.innerText||'').trim();
+   const value=option.href||option.value||'';
+   if(!/sortby=/i.test(value)) continue;
+   try {
+     const q=new URL(value.startsWith('sortby=')?'?'+value:value,url);
+     const key=q.searchParams.get('sortby')?.toLowerCase();
+     const order=q.searchParams.get('sortorder');
+     if(q.origin===location.origin && q.pathname===location.pathname && labels[key]?.test(title) &&
+        /^(asc|desc)$/i.test(order)) sortLinks.push([key,order]);
+   } catch {}
+ }
  const wait=ms=>new Promise(resolve=>setTimeout(resolve,ms));
- let range=null, next=null, stable=0, previous=-1, bottom=0;
+ let rescanned=false, range=null, next=null, stable=0, previous=-1, bottom=0;
  const started=performance.now();
- for(let step=0;step<22 && performance.now()-started<16000;step++){
+ for(let step=0;step<42 && performance.now()-started<18500;step++){
    const nav=navigation();
-   if(nav.denied || nav.status>=400 || location.href!==url) return {interrupted:true,nav};
+   if(nav.challenge || nav.denied || nav.status>=400 || location.href!==url) return {interrupted:true,nav};
    const page=read();
    if(range && page.range && (range[0]!==page.range[0] || range[1]!==page.range[1])){
      items.clear(); next=null; stable=0; previous=-1;
@@ -445,15 +483,42 @@ LISTING_BATCH = r"""(async () => {
    bottom=atEnd ? bottom+1 : 0;
    if(full && (next || range[1]>=range[2]) && stable>=2 && step>=4 &&
       (atEnd || window.scrollY>=3600)) break;
-   if(bottom>=4 && stable>=3 && step>=7) break;
+   if(bottom>=4 && stable>=3 && step>=7){
+     if(rescanned || !range || full) break;
+     // Revisit virtualized cards once without navigating or losing earlier IDs.
+     window.scrollBy({top:-window.scrollY,behavior:'instant'});
+     rescanned=true; bottom=stable=0;
+     await wait(700);
+     continue;
+   }
    window.scrollBy({top:Math.max(480,Math.min(900,window.innerHeight*0.85)),behavior:'instant'});
-   await wait(atEnd?550:320);
+   await wait(atEnd?550:rescanned?520:320);
  }
- return {url,range,next,filters:[...filters],items:[...items.values()].sort((a,b)=>a.position-b.position)};
+ const attributes=[...new Set([...document.querySelectorAll('h2,h3,h4,button[aria-expanded]')]
+   .map(node=>node.innerText?.trim()).filter(t=>t && t.length<55 &&
+    /\b(widths?|height|depth|material|size|shape|seats|capacity|style|design|type|finish|color|brand|price|features|assembly|weight|dimensions|length|pattern|fabric|storage|mount|configuration|rating)\b/i.test(t)
+    && !/[\n$]|shop by|ask magic|of the year/i.test(t)))].slice(0,24);
+ return {url,range,next,sortLinks,attributes,rescanned,filters:[...filters],items:[...items.values()].sort((a,b)=>a.position-b.position)};
 })()"""
 
 
+def popular_url(url):
+    parsed=urlparse(url)
+    params=[(k,v) for k,v in parse_qsl(parsed.query,keep_blank_values=True)
+            if k.lower() not in ('sortby','sortorder')]
+    params.extend([('sortorder','asc'),('sortby','mostpopular')])
+    return parsed._replace(query=urlencode(params)).geturl()
+
+
+def listing_url(url):
+    query=dict(parse_qsl(urlparse(url).query))
+    if query.get('sortby') in ('toprated','mostreviewed') and query.get('sortorder') in ('asc','desc'):
+        return url
+    return popular_url(url)
+
+
 def read_listing(store, session, target, url):
+    url=listing_url(url)
     target = target.visit(store,session,url)
     wait_listing(store, session, target, url)
     args = ('--store-id',store,'--session',session,'--target-id',target)
@@ -462,8 +527,12 @@ def read_listing(store, session, target, url):
         return nested(cli('page','exec',*args,'--timeout','25000','--base64',encoded),'result')
     result = execute(LISTING_BATCH)
     if not isinstance(result,dict): raise ListingProblem('页面批量读取未返回数据')
+    if result.get('wrongSort') and listing_url(url)!=popular_url(url):
+        raise ListingProblem('筛选入口发生跳转或排序未生效')
+    if result.get('wrongSort'): raise ValueError('Home Depot Most Popular 排序未生效，已保留断点')
     if result.get('interrupted'):
         nav = result.get('nav') or {}
+        if nav.get('challenge'): raise ValueError('Home Depot 真人验证，请在紫鸟完成验证后续采')
         if nav.get('denied') or (nav.get('status') or 0)>=400:
             raise ValueError(f"Home Depot 返回 HTTP {nav.get('status')} 错误或验证页，已停止")
         raise ListingProblem('采集过程中页面地址变化，未写入本页')
@@ -473,9 +542,10 @@ def read_listing(store, session, target, url):
     # after a native scroll, without reloading or starting another session.
     cards={str(x['product_id']):x for x in result.get('items',[])}
     if len(cards)<bounds[1]-bounds[0]+1 or (bounds[1]<bounds[2] and not result.get('next')):
+        result['rescanned']=True
         cli('page','scroll',*args,'--y','650',json_result=False)
         time.sleep(0.6)
-        extra=execute(SCRIPT)
+        extra=execute('(() => {const nav='+NAVIGATION+'; return nav.challenge || nav.denied || nav.status>=400 ? {blocked:true} : '+SCRIPT+';})()')
         if not isinstance(extra,dict) or extra.get('url')!=result.get('url') or not extra.get('range') or extra['range'][:2]!=bounds[:2]:
             check_navigation(store,session,target,url)
             raise ListingProblem('补读时分页范围变化，未写入本页')
@@ -486,7 +556,10 @@ def read_listing(store, session, target, url):
     return result
 
 
-class CategoryRequest(BaseModel):
+from backend.collection_limits import Duration, reviewed
+
+class CategoryRequest(Duration):
+    mode: Literal['daily','new','run'] = 'daily'
     daily_target: int = Field(default=0, ge=0, le=100000)
     category: str
     giga_category: str = Field(min_length=1)
@@ -725,10 +798,17 @@ def search_page(url):
 
 def quota_state(db, row, cp):
     day = datetime.now().date()
+    if cp.get('mode','daily')!='daily':
+        seen={str(p['product_id']) for p in json.loads(row.data) if p.get('product_id')}
+        cp['daily_count']=len(seen)
+        if len(seen)>=cp['daily_target']:
+            stop_quota(db,row,cp,'本次已达标','完成')
+            return None
+        return seen
     if cp.setdefault('day',str(day)) != str(day):
         stop_quota(db,row,cp,'已跨日，旧任务已结束，请使用当天计划','不完整')
         return None
-    seen = {pid for pid, stamp, _ in observations(db,row.giga_category) if stamp.date() == day}
+    seen = {pid for pid, stamp, entry in observations(db,row.giga_category) if stamp.date() == day and entry.get('source')!=focus.SOURCE}
     cp['daily_count'] = len(seen)
     if len(seen) >= cp['daily_target']:
         stop_quota(db,row,cp,'今日已达标','完成')
@@ -739,7 +819,7 @@ def quota_state(db, row, cp):
 def stop_quota(db,row,cp,reason,status):
     if status != '已暂停': cp['url'] = None
     row.status = status
-    row.error = f"{reason} · 当日去重 {cp.get('daily_count',0)}/{cp['daily_target']} · 本任务新增 {cp.get('added',0)}"
+    row.error = f"{reason} · 目标进度 {cp.get('daily_count',0)}/{cp['daily_target']} · 本任务新增 {cp.get('added',0)}"
     row.checkpoint = json.dumps(cp)
     db.commit()
 
@@ -749,7 +829,9 @@ class ListingProblem(ValueError):
 
 
 def validate_batch_page(cp, result):
-    if not isinstance(result,dict) or not result.get('range'):
+    if not isinstance(result,dict) or not result.get('items'):
+        raise ListingProblem('商品列表为空')
+    if not result.get('range'):
         raise ListingProblem('未识别分页范围')
     if result.get('url') and not search_page(result['url']):
         raise ListingProblem('搜索页跳转到其他页面')
@@ -766,7 +848,7 @@ def validate_batch_page(cp, result):
         raise ListingProblem(f'{start}–{end} 未识别到商品')
     # Repeated product cards and advertisements do not each yield a new ID.
     # Retry sparse results, then keep real IDs without claiming full coverage.
-    if count < slots and (cp['retries'] == 0 or count*2 < slots):
+    if count < slots and (cp.get('daily_new') or cp['retries'] == 0 or count*2 < slots):
         raise ListingProblem(f'{start}–{end} 共 {slots} 个位置，仅识别 {count} 个 ID')
     if count < slots:
         cp.setdefault('partial_pages',[]).append([cp['batch'],cp['index'],start,end,count])
@@ -785,7 +867,7 @@ def confirm_store_connection(store,session):
 def reconnect_store(store,session,tab,restart=False):
     if not restart: confirm_store_connection(store,session)
     if restart:
-        cli('store','close','--id',store,'--session',session,timeout=100)
+        cli('store','close','--id',store,'--session',session,timeout=100,json_result=False)
         tab.target = None
         time.sleep(3)
     cli('store','open','--id',store,'--expected-name','Homedepot-D28(+D59)-IDM',
@@ -796,7 +878,16 @@ def reconnect_store(store,session,tab,restart=False):
             tab.target = None
 
 
+def restartable_page(exc):
+    if isinstance(exc,(ClientAccessRequired,ZiniaoFailure)): return False
+    reason=str(exc)
+    if access_blocked(reason): return False
+    if re.search(r'真人验证|验证码|captcha|challenge|登录|HTTP (401|429)',reason,re.I): return False
+    return bool(re.search(r'商品列表为空|未识别到商品|等待商品列表超时|页面批量读取未返回数据',reason))
+
+
 def temporary_failure(exc):
+    if access_blocked(str(exc)): return False
     if isinstance(exc,ClientUnavailable): return True
     if isinstance(exc,ClientAccessRequired): return False
     if isinstance(exc, ZiniaoFailure): return exc.retryable
@@ -808,20 +899,262 @@ def temporary_failure(exc):
     return any(k in message for k in ('timeout','超时','http 502','http 503','http 504','session_dependency_unavailable','connection reset'))
 
 
+def measured_listing(stats, page, store, session, tab, url):
+    """Count attempts before filtering out known items or enforcing a quota."""
+    started=time.monotonic()
+    result={}
+    error=''
+    try:
+        result=read_listing(store,session,tab,url) or {}
+        return result
+    except Exception as exc:
+        error=str(exc)[:160] or type(exc).__name__
+        raise
+    finally:
+        cards={str(p['product_id']):p for p in result.get('items',[]) if p.get('product_id')}
+        bounds=result.get('range')
+        slots=0
+        if isinstance(bounds,(list,tuple)) and len(bounds)==3 and all(isinstance(x,int) for x in bounds):
+            slots=max(0,bounds[1]-bounds[0]+1)
+        seconds=round(time.monotonic()-started,1)
+        full=bool(slots and len(cards)==slots)
+        counts=dict(attempts=1,full=int(full),ids=len(cards),slots=slots,
+                    priced=sum(p.get('price') is not None for p in cards.values()),
+                    fallback=sum(bool(p.get('priceFallback')) for p in cards.values()),
+                    reread=int(bool(result.get('rescanned'))),errors=int(bool(error)),
+                    seconds=seconds)
+        for key,value in counts.items():
+            stats[key]=stats.get(key,0)+value
+        stats['attributes']=list(dict.fromkeys(stats.get('attributes',[])+result.get('attributes',[])))[:32]
+        stats['recent']=(stats.get('recent',[])+[dict(page=page,error=error,**counts)])[-8:]
+
+
+def listing_key(url):
+    parsed=urlparse(listing_url(url))
+    return parsed.path.rstrip('/'),tuple(sorted(parse_qsl(parsed.query)))
+
+
+def scanned_today(db,row,cp):
+    """Reuse only confirmed page transitions, including the last saved next link."""
+    if cp.get('mode')!='new' or not cp.get('day'): return {}
+    known={}
+    for cid,raw in db.execute(select(Capture.id,Capture.checkpoint).where(
+            Capture.giga_category==row.giga_category,Capture.id!=row.id,
+            Capture.id>cp.get('after_id',0),Capture.checkpoint.contains(cp['day'])).order_by(Capture.id)):
+        old=json.loads(raw)
+        if old.get('mode')!='new' or old.get('day')!=cp['day']: continue
+        links={}
+        for cursor in [old,*old.get('deferred',[])]:
+            if cursor.get('url') and cursor.get('offset'):
+                links[cursor.get('index'),cursor['offset']]=cursor['url']
+        pages=db.execute(select(CapturePage.branch,CapturePage.url,CapturePage.start,
+            CapturePage.end,CapturePage.total).where(CapturePage.capture_id==cid,
+            CapturePage.branch.like('search-%')).order_by(CapturePage.id.desc()))
+        incomplete={(b,i,s) for b,i,s,*_ in old.get('partial_pages',[])}
+        for branch,url,start,end,total in pages:
+            _,batch,i=branch.split('-')
+            i=int(i)
+            nxt=links.get((i,end))
+            if (int(batch),i,start) not in incomplete:
+                if nxt and search_page(nxt) and urlparse(nxt).path==urlparse(url).path:
+                    known[listing_key(url)]=(end,nxt)
+                elif (end>=total or end>=PAGE_LIMIT*24) and old.get('daily_count',0)<old.get('daily_target',0):
+                    known[listing_key(url)]=(end,None)
+            links[i,start-1]=url
+    return known
+
+
+def skip_scanned(cp,known):
+    while listing_key(cp['url']) in known:
+        end,nxt=known[listing_key(cp['url'])]
+        if end<=cp['offset']: break
+        cp['skipped']=cp.get('skipped',0)+1
+        cp['page']+=1
+        if not advance_listing(cp,nxt if cp['page']<PAGE_LIMIT else None,end,None):
+            return False
+    return True
+
+
+# Restrict automated partitions to Home Depot category links, never arbitrary URLs.
+TOPS_BASE=CATEGORIES['with-tops'][1].rsplit('/N-',1)[0]
+REVIEW_ROUTES={
+    'https://www.homedepot.com/b/Bath-Bathroom-Vanities/Best-Rated/N-5yc1vZcfv3Zbwo5q':'高评分',
+    TOPS_BASE+'/24-Inch-Vanities/N-5yc1vZcfw5Z1z0ke71':'24 英寸',
+    TOPS_BASE+'/White/N-5yc1vZcfw5Z1z0ua6v':'白色',
+    TOPS_BASE+'/36-Inch-Vanities/N-5yc1vZcfv3Z1z0ke6o':'36 英寸',
+    TOPS_BASE+'/Gray/N-5yc1vZcfw5Z1z0pi7b':'灰色',
+    TOPS_BASE+'/48-Inch-Vanities/N-5yc1vZcfw5Z1z0ke51':'48 英寸',
+    TOPS_BASE+'/Blue/N-5yc1vZcfw5Z1z0ua5s':'蓝色',
+    TOPS_BASE+'/30-Inch-Vanities/N-5yc1vZcfv3Z1z0ke6t':'30 英寸',
+    TOPS_BASE+'/42-Inch-Vanities/N-5yc1vZcfv3Z1z18nwv':'42 英寸',
+    TOPS_BASE+'/60-Inch-Vanities/N-5yc1vZcfw5Z1z0ke6n':'60 英寸',
+    TOPS_BASE+'/Brown/N-5yc1vZcfw5Z1z0lg1e':'棕色',
+    TOPS_BASE+'/72-Inch-Vanities/N-5yc1vZcfw5Z1z0kd5n':'72 英寸',
+    TOPS_BASE+'/Green/N-5yc1vZcfw5Z1z0pi7l':'绿色',
+    TOPS_BASE+'/Double-Sink/N-5yc1vZcfw5Z1z1pmr9':'双盆',
+    TOPS_BASE+'/Black/N-5yc1vZcfw5Z1z0pi7y':'黑色',
+    TOPS_BASE+'/Freestanding/N-5yc1vZcfw5Z1z18mig':'落地式',
+}
+
+
+def prepare_rotation(cp):
+    if cp.get('rotation') or cp.get('mode') not in ('new','daily','run'): return
+    roots=cp['roots']
+    def first(i):
+        return dict(index=i,url=roots[i],page=0,offset=0)
+    pending=[] if cp.get('draining') else [first(i) for i in range(cp['index']+1,len(roots))]
+    pending.extend(cp.get('deferred',[]))
+    fresh=[]
+    for url in REVIEW_ROUTES:
+        if url not in roots:
+            roots.append(url)
+            fresh.append(first(len(roots)-1))
+    previous=cp.pop('previous_roots',[])
+    if previous:
+        fresh.sort(key=lambda cursor:cursor['url'] in previous)
+    if (cp['page'] or previous) and fresh:
+        pending.append({k:cp[k] for k in ('index','url','page','offset')})
+        cp.update(fresh.pop(0))
+    cp.update(rotation=True,draining=True,deferred=fresh+pending,stale=0)
+
+
+def add_site_sorts(cp,root,result):
+    if root not in [VANITY_SEARCH,CATEGORIES['with-tops'][1],CATEGORIES['without-tops'][1]]: return
+    for key,order in result.get('sortLinks',[]):
+        if key not in ('toprated','mostreviewed') or order not in ('asc','desc'): continue
+        url=root+'?'+urlencode(dict(sortby=key,sortorder=order))
+        if url in cp['roots']: continue
+        cp['roots'].append(url)
+        cp['deferred'].insert(0,dict(index=len(cp['roots'])-1,page=0,offset=0,url=url))
+
+
+def preferred(item):
+    return (item.get('rating') or 0)>=4 and (item.get('reviews') or 0)>=20
+
+
+def review_order(item, by_rating):
+    rating,reviews=item.get('rating') or 0,item.get('reviews') or 0
+    return (preferred(item),rating,reviews) if by_rating else (preferred(item),reviews,rating)
+
+
+def prefer_unread(cp,visited):
+    # Stable order within each group retains the site's rotation and paging.
+    if visited and cp.get('rotation') and cp.get('deferred'):
+        cp['deferred'].sort(key=lambda cursor: listing_key(cursor['url']) in visited)
+
+
+def advance_listing(cp, nxt, end, added, visited=None):
+    """Give unvisited roots priority over a stale tail, then drain saved tails."""
+    if added is not None:
+        low=added==0 or added*10<=end-cp.get('offset',0)
+        cp['stale']=cp.get('stale',0)+1 if low else 0
+    if nxt:
+        cp.update(url=nxt,offset=end)
+        if cp.get('rotation'):
+            if not cp['deferred'] or (cp['page']%2 and not cp.get('stale')):
+                return True
+        elif (cp.get('mode')!='new' or cp.get('stale',0)<3 or cp.get('draining')
+                or cp['index']+1>=len(cp['roots'])):
+            return True
+        cp.setdefault('deferred',[]).append({key:cp[key] for key in ('index','page','url','offset')})
+    cp['stale']=0
+    prefer_unread(cp,visited)
+    if not cp.get('draining') and cp['index']+1<len(cp['roots']):
+        i=cp['index']+1
+        cp.update(index=i,page=0,offset=0,url=cp['roots'][i])
+    elif cp.get('deferred'):
+        cp.update(cp['deferred'].pop(0),draining=True)
+    else:
+        cp.pop('draining',None)
+        return False
+    return True
+
+
+def wait_for_round(db,row,cp):
+    db.refresh(row,['status'])
+    due=datetime.now()+timedelta(minutes=2)
+    cp.update(after_id=row.id,batch=cp.get('batch',1)+1,batch_added=0,
+              next_round=due.isoformat(timespec='seconds'),url=VANITY_SEARCH)
+    for key in ('roots','rotation','deferred','draining','stale','retried_url'):
+        cp.pop(key,None)
+    row.status='已暂停' if row.status=='暂停中' else '等待补采'
+    row.error='手动暂停' if row.status=='已暂停' else f"进度 {cp['daily_count']}/{cp['daily_target']} · {due:%H:%M:%S} 开始下一轮"
+    row.checkpoint=json.dumps(cp)
+    db.commit()
+
+
+def visited_pages(db,row):
+    return {listing_key(url) for url in db.scalars(select(CapturePage.url).join(
+        Capture,Capture.id==CapturePage.capture_id).where(Capture.giga_category==row.giga_category,
+        CapturePage.branch.like('search-%')).distinct())}
+
+
+def prioritize_unfinished(db,row,cp,visited):
+    """Resume yesterday's remaining category pages before revisiting its shallow pages."""
+    if (not cp.get('daily_new') or cp.get('cycle',1)!=1 or cp.get('carried_day')
+            or not cp.get('rotation') or not cp.get('day')): return
+    yesterday=str(datetime.fromisoformat(cp['day']).date()-timedelta(days=1))
+    cp['carried_day']=yesterday
+    records=db.scalars(select(Capture.checkpoint).where(
+        Capture.giga_category==row.giga_category,Capture.id<row.id,
+        Capture.checkpoint.contains(yesterday)).order_by(Capture.id.desc()))
+    for raw in records:
+        prior=json.loads(raw)
+        if prior.get('day')!=yesterday or not prior.get('daily_new'): continue
+        if prior.get('exhausted'): return
+        roots=prior.get('roots',[])
+        current={listing_key(root):i for i,root in enumerate(cp['roots'])}
+        # Pin the active cursor. Only move pending entries ahead, retaining
+        # today's queued URLs for later checks of changed merchandise.
+        queued={listing_key(x['url']) for x in [cp,*cp['deferred']]}
+        pending=[]
+        for cursor in prior.get('deferred',[]):
+            i=cursor.get('index',-1)
+            if not 0<=i<len(roots) or not cursor.get('offset'): continue
+            index=current.get(listing_key(roots[i]))
+            url=cursor.get('url')
+            if index is None or not url or not search_page(url): continue
+            if urlparse(url).path!=urlparse(roots[i]).path or listing_key(url) in queued or listing_key(url) in visited: continue
+            pending.append(dict(index=index,url=url,page=cursor['page'],offset=cursor['offset']))
+            queued.add(listing_key(url))
+        cp['deferred']=pending+cp['deferred']
+        return
+
+
 def run_quota(db,row,cp,items,store,session,tab,seen):
+    past={pid for pid,_,_ in observations(db,row.giga_category)} if cp.get('mode')=='new' else set()
+    if cp.get('mode')=='new':
+        past.update(db.scalars(select(hd_daily.FirstSeen.pid)))
+    label={'new':'新品','run':'本次'}.get(cp.get('mode'),'今日')
     if 'roots' not in cp:
         roots = [VANITY_SEARCH, CATEGORIES['with-tops'][1], CATEGORIES['without-tops'][1]]
         saved = db.scalars(select(Capture.url).where(Capture.giga_category==row.giga_category).distinct())
         roots.extend(url for url in saved if branch_for(url))
         roots.extend(url for url in latest_scan(db).get('queue',[]) if branch_for(url))
-        cp.update(roots=list(dict.fromkeys(roots)), index=0, url=VANITY_SEARCH, offset=0, pages=0,
-                  batch=1, batch_added=0, added=0, empty_batches=0, retries=0, page=0)
+        cp.update(roots=list(dict.fromkeys(roots)), index=0, url=VANITY_SEARCH, offset=0, pages=cp.get('pages',0),
+                  batch=cp.get('batch',1), batch_added=0, added=cp.get('added',0), empty_batches=0, retries=0, page=0)
+    known=scanned_today(db,row,cp)
+    # Prefer an untouched category to a long previously scanned search or category.
+    if known and not cp.get('rotation') and not cp.get('page') and not cp.get('pages') and not cp.get('index') and not cp.get('deferred'):
+        cp['roots'].sort(key=lambda root:listing_key(root) in known)
+        cp['url']=cp['roots'][0]
+    elif (known and not cp.get('pages') and cp.get('page',0)>=3 and not cp.get('draining')
+          and cp['index']+1<len(cp['roots']) and listing_key(cp['roots'][cp['index']+1]) not in known):
+        cp.setdefault('deferred',[]).append({k:cp[k] for k in ('index','page','url','offset')})
+        cp['index']+=1
+        cp.update(page=0,offset=0,stale=0,url=cp['roots'][cp['index']])
+    prepare_rotation(cp)
+    visited=visited_pages(db,row) if cp.get('daily_new') else None
+    prioritize_unfinished(db,row,cp,visited)
+    prefer_unread(cp,visited)
     def progress(message):
+        if cp.get('skipped'):
+            message+=f" · 已跳过今日扫描页 {cp['skipped']} 页"
         if cp.get('pace'):
             pace=cp['pace']
             seconds=sum(p[0] for p in pace)
             message+=f" · 近 {len(pace)} 页均 {seconds/len(pace):.0f} 秒 · 每分钟新增 {60*sum(p[1] for p in pace)/max(1,seconds):.1f}"
-        row.error = f"今日 {len(seen)}/{cp['daily_target']} · 第 {cp['batch']} 轮 · {cp['pages']} 页 · {message}"
+        row.error = f"{label} {len(seen)}/{cp['daily_target']} · 第 {cp['batch']} 轮 · {cp['pages']} 页 · {message}"
         row.checkpoint = json.dumps(cp)
         db.commit()
     def interrupted():
@@ -829,7 +1162,7 @@ def run_quota(db,row,cp,items,store,session,tab,seen):
         if row.status == '暂停中':
             stop_quota(db,row,cp,'手动暂停','已暂停')
             return True
-        if cp['day'] != str(datetime.now().date()):
+        if (cp.get('daily_new') or cp.get('mode','daily')=='daily') and cp['day'] != str(datetime.now().date()):
             stop_quota(db,row,cp,'已跨日，停止本次采集','不完整')
             return True
         return False
@@ -842,12 +1175,32 @@ def run_quota(db,row,cp,items,store,session,tab,seen):
         entry = dict(time=datetime.now().strftime('%H:%M:%S'),page=cp['page']+1,action=action,
                      reason=str(exc)[:320] if exc else '',request_id=getattr(exc,'request_id',''))
         cp['events'] = (cp.get('events',[])+[entry])[-30:]
-    home_required = True
-    reconnect = None
+    reconnect = True if cp.pop('restart_pending',False) else None
+    home_required = reconnect is None
+    if reconnect: cp['retried_url']=cp['url']
     page_started = time.monotonic()
     while not interrupted():
+        if cp.get('deadline') and datetime.now()>=datetime.fromisoformat(cp['deadline']):
+            if cp.get('daily_new'):
+                hd_daily.finish_batch(db,row,cp)
+            else:
+                stop_quota(db,row,cp,'已到单次时长上限','已暂停')
+            return
+        if known and not skip_scanned(cp,known):
+            if cp.get('daily_new'):
+                hd_daily.finish_batch(db,row,cp,exhausted=True)
+            else:
+                wait_for_round(db,row,cp)
+            return
         url = cp['url']
         root = cp['roots'][cp['index']]
+        if cp.get('rotation'):
+            site_sort=dict(parse_qsl(urlparse(root).query)).get('sortby')
+            by_rating=site_sort=='toprated' if site_sort else cp['index']%2==1
+            cp['route']=REVIEW_ROUTES.get(root,{'with-tops':'带台面','without-tops':'不带台面'}.get(branch_for(root),'热门搜索'))
+            if site_sort in ('toprated','mostreviewed'):
+                cp['route']='网站高评分排序' if by_rating else '网站评论数排序'
+            cp['order']='评分优先' if by_rating else '评论数优先'
         if not search_page(url): raise ValueError('链接超出浴室柜搜索范围')
         try:
             if reconnect is not None:
@@ -866,19 +1219,53 @@ def run_quota(db,row,cp,items,store,session,tab,seen):
                 if interrupted(): return
                 home_required = False
             progress(f"入口 {cp['index']+1}/{len(cp['roots'])} · 第 {cp['page']+1}/{PAGE_LIMIT} 页 · 预期从 {cp['offset']+1} 开始")
-            result = read_listing(store,session,tab,url)
+            if cp.get('mode')=='new':
+                result=measured_listing(cp.setdefault('quality',{}),cp['page']+1,store,session,tab,url)
+            else:
+                result=read_listing(store,session,tab,url)
+            if cp.get('rotation') and result.get('url') and urlparse(result['url']).path!=urlparse(root).path:
+                raise ListingProblem('筛选入口发生跳转')
             start,end,total = validate_batch_page(cp,result)
         except (ValueError,TimeoutError,subprocess.TimeoutExpired) as exc:
             if interrupted(): return
             reason = str(exc)[:320] or '等待紫鸟超时'
             event('读取或重连失败',exc)
             cp['last_issue'] = reason
-            if url == VANITY_SEARCH and reason.startswith(('Home Depot 返回 HTTP 404，','未识别分页范围')):
-                cp.update(index=1,url=cp['roots'][1],retries=0)
+            cp['transient_failure'] = temporary_failure(exc)
+            if access_blocked(reason):
+                stop_quota(db,row,cp,f"第 {cp['page']+1} 页 · 访问受限，已保留断点 · {reason}",'已暂停')
+                return
+            if (cp.get('rotation') and cp['deferred'] and
+                    (reason.startswith(('Home Depot 返回 HTTP 404','Home Depot 返回 HTTP 410','页面跳转到首页','筛选入口发生跳转'))
+                     or (root in REVIEW_ROUTES and reason.startswith(('未识别分页范围','等待商品列表超时','商品列表为空'))))):
+                event('入口不可用，切换下一分区',exc)
+                advance_listing(cp,None,cp['offset'],None)
+                progress('筛选入口暂不可用，已切换')
+                if delay(5): return
+                continue
+            if restartable_page(exc):
+                if cp.get('retried_url')==url:
+                    stop_quota(db,row,cp,f"第 {cp['page']+1} 页 · 重启后仍未恢复 · {reason}",'已暂停')
+                    return
+                cp['retried_url']=url
+                cp['retries']+=1
+                reconnect=True
+                home_required=False
+                event('保留当前页，重启店铺浏览器',exc)
+                progress('正在重启店铺浏览器，随后重读当前页')
+                continue
+            if not cp.get('rotation') and url == VANITY_SEARCH and cp['index']+1<len(cp['roots']) and reason.startswith(('Home Depot 返回 HTTP 404，','未识别分页范围')):
+                cp.update(index=cp['index']+1,url=cp['roots'][cp['index']+1],retries=0,offset=0,page=0)
                 progress('搜索入口没有可用分页，转入浴室柜分类')
                 home_required = True
                 if delay(10): return
                 continue
+            if cp.get('retried_url')==url:
+                stop_quota(db,row,cp,f'重启后仍未恢复 · {reason}','已暂停')
+                return
+            if cp.get('daily_new') and isinstance(exc,ListingProblem):
+                stop_quota(db,row,cp,f"本页数据不完整，已保留断点 · {reason}",'已暂停')
+                return
             if not temporary_failure(exc) or cp['retries'] >= 3:
                 why = ('紫鸟账号或终端需处理' if isinstance(exc,ClientAccessRequired) else
                        '本机连接重试已用尽' if isinstance(exc,ClientUnavailable) else
@@ -905,14 +1292,19 @@ def run_quota(db,row,cp,items,store,session,tab,seen):
             home_required = True
             continue
         if interrupted(): return
+        cp.pop('retried_url',None)
         new = []
         stamp = datetime.now().astimezone()
-        if str(stamp.date()) != cp['day']:
+        if (cp.get('daily_new') or cp.get('mode','daily')=='daily') and str(stamp.date()) != cp['day']:
             stop_quota(db,row,cp,'已跨日，停止本次采集','不完整')
             return
-        for item in result['items']:
+        candidates=result['items']
+        if cp.get('rotation'):
+            add_site_sorts(cp,root,result)
+            candidates=sorted(candidates,key=lambda item:review_order(item,by_rating),reverse=True)
+        for item in candidates:
             pid = str(item.get('product_id') or '')
-            if not pid or pid in seen: continue
+            if not pid or pid in seen or pid in past or not reviewed(item): continue
             item.update(captured_at=stamp.isoformat(),source_category=branch_for(root) or '浴室柜搜索')
             item['position'] += start-1
             items[pid] = item
@@ -923,41 +1315,64 @@ def run_quota(db,row,cp,items,store,session,tab,seen):
         cp['pace']=(cp.get('pace',[])+[[round(now-page_started,2),len(new)]])[-5:]
         page_started=now
         cp['daily_count'] = len(seen)
+        if cp.get('rotation'):
+            cp['preferred']=cp.get('preferred',0)+sum(map(preferred,new))
         cp['added'] += len(new)
         cp['batch_added'] += len(new)
         if cp['retries']: event('本页恢复成功')
         cp['pages'] += 1
+        cp.pop('runtime_retries',None)
+        cp.pop('page_retries',None)
+        cp.pop('transient_failure',None)
+        cp.pop('last_issue',None)
+        if cp['pages']>=3: cp.pop('backoffs',None)
         cp['page'] += 1
         cp['retries'] = 0
+        if cp.get('daily_new') and new:
+            db.execute(sqlite_insert(hd_daily.FirstSeen).on_conflict_do_nothing(index_elements=['pid']),
+                       [dict(pid=str(p['product_id']),day=cp['day']) for p in new])
         save_page(db,row.id,f"search-{cp['batch']}-{cp['index']}",url,start,end,total,new)
         if new: row.data = json.dumps(list(items.values()),ensure_ascii=False)
         if len(seen) >= cp['daily_target']:
-            stop_quota(db,row,cp,'今日已达标','完成')
+            stop_quota(db,row,cp,label+'已达标','完成')
             return
         nxt = result.get('next')
         actual = urlparse(result.get('url') or url)
         valid_next = (nxt and nxt != url and search_page(nxt) and urlparse(nxt).path == actual.path
                       and set(parse_qsl(urlparse(root).query)).issubset(parse_qsl(urlparse(nxt).query)))
-        if valid_next and end<total and cp['page']<PAGE_LIMIT:
-            cp.update(url=nxt,offset=end)
-        else:
-            cp['index'] += 1
-            if cp['index'] == len(cp['roots']):
-                cp['empty_batches'] = 0 if cp['batch_added'] else cp['empty_batches']+1
-                if cp['empty_batches'] >= 2 or cp['batch'] >= 10:
-                    reason = '连续两轮没有新增' if cp['empty_batches'] >= 2 else '达到本次 10 轮上限'
-                    cp.update(index=0,page=0,offset=0,url=cp['roots'][0],batch=1,batch_added=0,empty_batches=0)
-                    stop_quota(db,row,cp,reason,'已暂停')
-                    return
-                cp.update(index=0,batch=cp['batch']+1,batch_added=0)
-                home_required = True
+        if cp.get('daily_new') and end<total and cp['page']<PAGE_LIMIT and not valid_next:
+            stop_quota(db,row,cp,'未找到有效下一页，需检查分页','已暂停')
+            return
+        next_url = nxt if valid_next and end<total and cp['page']<PAGE_LIMIT else None
+        if visited is not None: visited.add(listing_key(url))
+        if not advance_listing(cp,next_url,end,len(new),visited):
+            if cp.get('daily_new'):
+                hd_daily.finish_batch(db,row,cp,exhausted=True)
+                return
+            if cp.get('daily_target') and cp.get('mode') in ('new','run','daily'):
+                wait_for_round(db,row,cp)
+                return
+            cp['empty_batches'] = 0 if cp['batch_added'] else cp['empty_batches']+1
+            if cp['empty_batches'] >= 2 or cp['batch'] >= 10:
+                reason = '连续两轮没有新增' if cp['empty_batches'] >= 2 else '达到本次 10 轮上限'
+                cp.update(index=0,page=0,offset=0,url=cp['roots'][0],batch=1,batch_added=0,empty_batches=0)
+                stop_quota(db,row,cp,reason,'已暂停')
+                return
+            cp.update(index=0,batch=cp['batch']+1,batch_added=0)
+            home_required = True
             cp.update(url=cp['roots'][cp['index']],offset=0,page=0)
+        if cp.get('daily_new') and (cp['pages']>=hd_daily.PAGE_BATCH or cp['added']>=hd_daily.ITEM_BATCH):
+            hd_daily.finish_batch(db,row,cp)
+            return
         progress(f"本页新增 {len(new)} · 本任务新增 {cp['added']}")
-        if delay(10): return
+        # Only reduce idle time on clean, complete reads.
+        wait=5 if cp.get('mode')=='new' and not result.get('rescanned') and not cp.get('last_issue') else 10
+        if delay(wait): return
 
 
 
 def run_category(capture_id, category):
+    checkpoint={}
     session = None
     items = {}
     with SessionLocal() as db:
@@ -967,6 +1382,9 @@ def run_category(capture_id, category):
             checkpoint = json.loads(row.checkpoint)
             if checkpoint['category'] != category: raise ValueError('任务断点与类目不匹配')
             if checkpoint.get('daily_target'):
+                if checkpoint.get('daily_new') and checkpoint['day']!=str(datetime.now().date()):
+                    stop_quota(db,row,checkpoint,'已跨日，停止本次采集','不完整')
+                    return
                 seen = quota_state(db,row,checkpoint)
                 if seen is None: return
                 checkpoint['retries'] = 0
@@ -1097,11 +1515,24 @@ def run_category(capture_id, category):
             db.rollback()
             row = db.get(Capture, capture_id)
             items = {item['product_id']: item for item in json.loads(row.data) if item.get('product_id')}
-            row.status = '不完整' if items else '失败'; row.error = str(exc)[:2000]
+            saved=json.loads(row.checkpoint or '{}')
+            if row.status=='暂停中':
+                row.status='已暂停'
+                row.error='手动暂停'
+            else:
+                row.status = '不完整' if items else '失败'
+                row.error = str(exc)[:2000]
+                if saved.get('daily_new') and saved.get('url') and temporary_failure(exc):
+                    saved['runtime_failed_at']=datetime.now().isoformat(timespec='seconds')
+                    row.checkpoint=json.dumps(saved)
         finally:
             if session:
                 try: cli('session', 'end', session, timeout=30)
                 except Exception: pass
+            if checkpoint.get('daily_new'):
+                saved=json.loads(row.checkpoint)
+                saved['ended_at']=datetime.now().isoformat(timespec='seconds')
+                row.checkpoint=json.dumps(saved)
             db.commit(); lock.release()
 
 @router.post('/category-runs')
@@ -1118,7 +1549,10 @@ def create_category_run(req: CategoryRequest):
             if req.category == 'bathroom-vanities':
                 initial.update(monitor=True, details_only=req.details_only)
                 if req.daily_target and not req.details_only:
-                    initial.update(daily_target=req.daily_target, day=str(datetime.now().date()),url=VANITY_SEARCH)
+                    initial['max_minutes']=req.max_minutes
+                    if req.max_minutes:
+                        initial['deadline']=(datetime.now()+timedelta(minutes=req.max_minutes)).isoformat()
+                    initial.update(daily_target=req.daily_target, mode=req.mode, day=str(datetime.now().date()),url=VANITY_SEARCH)
             row = Capture(store_id='27090304716803', session_id='', target_id='', giga_category=req.giga_category, checkpoint=json.dumps(initial),
                           created_at=datetime.now(timezone.utc).isoformat(), status='运行中', url=partition_url or CATEGORIES[req.category][1])
             db.add(row); db.commit(); db.refresh(row); capture_id = row.id
@@ -1145,7 +1579,8 @@ def run_capture(capture_id: int, req: CaptureRequest):
                 command = [cli]
             proc = subprocess.run(command + ['page', 'exec', '--session', req.session_id,
                 '--store-id', req.store_id, '--target-id', req.target_id, '--base64', script],
-                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=90)
+                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=90,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
             if proc.returncode:
                 raise ValueError((proc.stdout or proc.stderr or '紫鸟命令失败')[:2000])
             payload = json.loads(proc.stdout)
@@ -1188,18 +1623,34 @@ def create_capture(req: CaptureRequest):
 
 @router.post('/captures/{capture_id}/resume')
 def resume_capture(capture_id: int):
+    return restart_capture(capture_id)
+
+
+def restart_capture(capture_id,automatic=False):
     if not lock.acquire(blocking=False): raise HTTPException(409, '已有采集任务运行中')
     try:
         with SessionLocal() as db:
             row = db.get(Capture, capture_id)
             if not row: raise HTTPException(404, '采集记录不存在')
-            if row.status not in ('失败', '不完整', '已暂停'): raise HTTPException(409, '仅可续采失败、不完整或已暂停的任务')
+            if row.status not in (('等待补采',) if automatic else ('失败', '不完整', '已暂停')): raise HTTPException(409, '仅可续采失败、不完整或已暂停的任务')
             if not row.checkpoint: raise HTTPException(409, '旧任务没有分页断点，无法安全续采；请新建任务')
             try: checkpoint = json.loads(row.checkpoint); category = checkpoint['category']
             except (ValueError, KeyError, TypeError): raise HTTPException(409, '任务断点损坏，无法续采')
-            if checkpoint.get('daily_target') and checkpoint.get('day') != str(datetime.now().date()):
+            if checkpoint.get('daily_new'): raise HTTPException(409,'请在每日新品计划中恢复')
+            if checkpoint.get('daily_target') and checkpoint.get('mode','daily')=='daily' and checkpoint.get('day') != str(datetime.now().date()):
                 raise HTTPException(409,'此任务已跨日，请新建今日采集')
             if category not in CATEGORIES or not checkpoint.get('url'): raise HTTPException(409, '任务没有可继续的分页断点')
+            if checkpoint.get('max_minutes'):
+                if automatic and datetime.now().isoformat()>=checkpoint.get('deadline',''):
+                    row.status='已暂停'
+                    row.error='已到单次时长上限'
+                    db.commit()
+                    lock.release()
+                    return {'id':capture_id}
+                if not automatic:
+                    checkpoint['deadline']=(datetime.now()+timedelta(minutes=checkpoint['max_minutes'])).isoformat()
+            checkpoint.pop('retried_url',None)
+            row.checkpoint=json.dumps(checkpoint)
             row.status = '运行中'; row.error = '正在从上次完成的页面继续'; db.commit()
         threading.Thread(target=run_category, args=(capture_id, category), daemon=True).start()
         return {'id': capture_id}
@@ -1211,6 +1662,9 @@ def pause_capture(capture_id: int):
     with SessionLocal() as db:
         row = db.get(Capture, capture_id)
         if not row: raise HTTPException(404, '采集记录不存在')
+        if row.status=='等待补采':
+            row.status='已暂停'; row.error='手动暂停'; db.commit()
+            return {'ok':True}
         if row.status != '运行中' or not row.checkpoint: raise HTTPException(409, '仅可暂停运行中的类目采集')
         row.status = '暂停中'; row.error = '正在完成当前页后暂停'; db.commit()
         return {'ok': True}
@@ -1323,4 +1777,25 @@ def capture_items(capture_id: int, page: int = 1, size: int = 100, min_price: fl
 
 import backend.focus as focus
 
-threading.Thread(target=schedule_loop, daemon=True, name='competitor-scheduler').start()
+def category_tick():
+    from backend.market_scope import scheduled
+    scheduled('hd')
+    if lock.locked(): return
+    now=datetime.now()
+    with SessionLocal() as db:
+        pending=db.scalars(select(Capture).where(Capture.status=='等待补采').order_by(Capture.id)).all()
+        for row in sorted(pending,key=lambda r:json.loads(r.checkpoint)['next_round']):
+            cp=json.loads(row.checkpoint)
+            if cp.get('mode')=='daily' and cp.get('day')!=str(now.date()):
+                row.status='不完整'; row.error='当日累计已跨日'; db.commit()
+                continue
+            if cp['next_round']<=now.isoformat():
+                restart_capture(row.id,automatic=True)
+            break
+
+
+from backend import hd_selection, hd_daily
+hd_daily.Daily.__table__.create(engine,checkfirst=True)
+hd_daily.FirstSeen.__table__.create(engine,checkfirst=True)
+hd_selection.Settings.__table__.create(engine,checkfirst=True)
+hd_selection.Pick.__table__.create(engine,checkfirst=True)
