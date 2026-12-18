@@ -18,14 +18,12 @@ import CompetitorHistory from './components/CompetitorHistory.vue'
 import { DataBoard, Goods, Refresh, Search, Setting, TrendCharts, Box, Shop, EditPen, CollectionTag, ArrowDown, ArrowRight } from '@element-plus/icons-vue'
 
 
-const sections = ['每日监控','采集计划','分区管理','执行记录']
-const section = ref(sections[0]!), collectionOpen = ref(false)
+const section = ref('每日监控')
 const scope = ref('Bathroom Vanities')
 const supported = computed(()=>scope.value === 'Bathroom Vanities')
 const running = computed(()=>captures.value.find(c=>['运行中','暂停中'].includes(c.status)))
 function openSection(label:string) {
   section.value = label
-  collectionOpen.value = true
   captureError.value = ''
   selectMenu('采集任务')
 }
@@ -130,7 +128,6 @@ function switchMarket(value:string) {
 }
 const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods],
   ['采集任务', Refresh],['重点监测',DataBoard],['规则选品', TrendCharts],['云仓匹配', Goods],['选品库', CollectionTag],
-  ...(market.value==='hd' ? [['采集工具',Setting]] : []),
   ...(user.value?.role==='viewer'?[]:[['Listing 审核', EditPen]]), ['供应商', Shop],
   ...(isAdmin.value?[['设置', Setting]]:[])] as any[])
 const isCategory = computed(() => categories.value.some(c => c.name === active.value))
@@ -249,17 +246,9 @@ onUnmounted(() => clearInterval(captureTimer))
              :class="{on:active===platformTitle && platformView===name}" @click="active=platformTitle;platformView=name">
           <el-icon><component :is="icon"/></el-icon><span>{{name}}</span>
         </div>
-        <div v-else-if="name==='采集工具'" class="nav" @click="collectionOpen=!collectionOpen">
-          <el-icon><Setting/></el-icon><span>浴室柜采集工具</span>
-          <el-icon class="tree-toggle"><component :is="collectionOpen ? ArrowDown : ArrowRight"/></el-icon>
-        </div>
         <div v-else class="nav" :class="{ on: active === name || (name === '全部产品' && isCategory) }" @click="selectMenu(name)">
           <el-icon><component :is="icon" /></el-icon><span>{{ name }}</span>
           <el-icon v-if="name === '全部产品'" class="tree-toggle"><component :is="treeOpen ? ArrowDown : ArrowRight" /></el-icon>
-        </div>
-        <div v-if="name==='采集工具' && collectionOpen" class="category-tree capture-tree">
-          <button v-for="label in sections" :key="label" class="tree-item" :class="{on:active==='采集任务' && section===label}" @click="openSection(label)">{{label}}<i v-if="label==='执行记录' && running"></i></button>
-          <button class="tree-item" :class="{on:active==='历史竞品查询'}" @click="selectMenu('历史竞品查询')">历史竞品查询</button>
         </div>
         <div v-if="name === '全部产品' && treeOpen" class="category-tree">
           <div v-for="c in categories" :key="c.name" class="tree-item" :class="{ on: active === c.name }" @click="selectCategory(c.name)">
