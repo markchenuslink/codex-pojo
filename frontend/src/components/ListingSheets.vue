@@ -13,7 +13,8 @@ const specLabels:Record<string,Record<number,string>>={
   'Bathroom Vanities':{2:'安装方式',8:'台盆类型',9:'台面厚度',10:'架子数量',11:'开放收纳',12:'抽屉数量',13:'门数量',14:'把手',15:'软关闭',16:'台盆内长',17:'台盆内宽',18:'台盆内深',19:'柜子颜色',20:'台盆颜色',21:'柜体材质',22:'台盆材质',23:'承重',24:'3孔直径',25:'龙头孔直径',26:'Drain Pipe',27:'台盆形状'},
   'Shower Doors':{14:'框架类型',15:'Door Type',16:'玻璃厚度',17:'有无把手',18:'有无圆导轨',19:'玻璃纹理',20:'总宽 × 高 (in)',21:'最小开口宽 (in)',22:'最大开口宽 (in)',23:'开口高 (in)',24:'最小安装宽 (in)',25:'可反向安装'}
 }
-const storage = 'giga.listing.v1'
+import { user } from '../team'
+const storage = 'giga.listing.v1'+(user.value?'.'+user.value.name.length+'.'+user.value.name:'')
 const drafts = ref<any[]>(JSON.parse(localStorage.getItem(storage)||'[]'))
 const review = ref(!!drafts.value.length)
 const products = ref<any[]>([]), chosen = ref<any[]>([]), selected = ref<any[]>([])

@@ -1,7 +1,8 @@
 import axios from 'axios'
 
 // During upgrades the existing server may still be serving the previous API.
-const standard = 'http://127.0.0.1:8000/api'
+import { protect } from './team'
+const standard = import.meta.env.PROD ? '/api' : 'http://127.0.0.1:8000/api'
 const upgraded = 'http://127.0.0.1:8001/api'
 let endpoint: Promise<string> | undefined
 const discover = () => axios.get(standard + '/competitors/monitor', {timeout:4000,params:{giga_category:'__probe__'}})
@@ -11,8 +12,9 @@ const discover = () => axios.get(standard + '/competitors/monitor', {timeout:400
     return upgraded
   })
 export const api = axios.create({baseURL:standard})
+protect(api)
 api.interceptors.request.use(async config => {
-  if (config.url?.startsWith('/competitors')) {
+  if (import.meta.env.DEV && config.url?.startsWith('/competitors')) {
     endpoint ??= discover().catch(error => { endpoint = undefined; throw error })
     config.baseURL = await endpoint
   }

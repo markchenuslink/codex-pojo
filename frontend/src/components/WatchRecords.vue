@@ -10,7 +10,7 @@ async function loadTasks(){
   if(!hasTasks)return
   const current=++version
   try{
-    const {data}=await axios.get('http://127.0.0.1:8000/api/competitors/captures',{timeout:15000})
+    const {data}=await axios.get(import.meta.env.PROD?'/api/competitors/captures':'http://127.0.0.1:8000/api/competitors/captures',{timeout:15000})
     if(current!==version)return
     tasks.value=data.filter((t:any)=>t.focus&&t.giga_category===props.category)
     failed.value=false

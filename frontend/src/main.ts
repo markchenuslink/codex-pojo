@@ -3,4 +3,5 @@ import ElementPlus from 'element-plus'
 import 'element-plus/dist/index.css'
 import './style.css'
 import App from './App.vue'
-createApp(App).use(ElementPlus).mount('#app')
+import Team from './Team.vue'
+createApp(import.meta.env.PROD ? Team : App).use(ElementPlus).mount('#app')

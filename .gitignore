@@ -8,3 +8,7 @@ webdriver-pilot.json
 .competitor-capture.lock
 
 .listing-model/
+
+.team/
+*.db-*
+/frontend/team-dist/

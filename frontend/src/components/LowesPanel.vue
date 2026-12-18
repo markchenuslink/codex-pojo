@@ -15,8 +15,12 @@ const props = defineProps<{view:string,hd?:boolean,category:string,categories:{n
 const platform=props.hd?'Home Depot':'Lowe’s'
 const emit=defineEmits<{category:[value:string]}>()
 const custom=props.category!=='Bathroom Vanities'
-const base=props.hd?'http://127.0.0.1:8000/api/hd':'http://127.0.0.1:8002'
+import { protect,user } from '../team'
+const isAdmin=computed(()=>!user.value || user.value.role==='admin')
+const viewer=computed(()=>user.value?.role==='viewer')
+const base=import.meta.env.PROD?(props.hd?'/api/hd':'/lowes'):props.hd?'http://127.0.0.1:8000/api/hd':'http://127.0.0.1:8002'
 const api=axios.create({baseURL:base+(custom?'/categories':''),params:custom?{category:props.category}:{},timeout:15000})
+protect(api)
 const editEntry=ref(false),entry=ref('')
 function openEntry(){entry.value=status.value.entry;editEntry.value=true}
 const status = ref<any>({jobs:[],plan:{},count:0,picks:0})
@@ -151,7 +155,7 @@ let timer:number, version=0, signature=''
 async function readStatus(){
   const current=await api.get('/status')
   const daily=current.data.daily_new
-  if(!props.hd || custom || !collecting.value || !daily?.hold || daily.recovery_version) return current
+  if(import.meta.env.PROD || !props.hd || custom || !collecting.value || !daily?.hold || daily.recovery_version) return current
   try {
     const updated=await axios.get('http://127.0.0.1:8001/api/hd/status',{timeout:3500})
     if(updated.data.daily_new?.recovery_version>=2) return updated
@@ -266,7 +270,7 @@ onUnmounted(()=>window.clearInterval(timer))
         <h2>每日采集计划</h2>
         <el-tag :type="status.plan.at?'success':'info'">{{status.plan.at?'已启用 · '+status.plan.at+' · '+status.plan.quantity+' 件':'未启用'}}</el-tag>
         <small v-if="status.plan.at && status.plan.max_runs">今日已启动 {{quota?.starts_today ?? status.jobs.find((j:any)=>j.plan_day===new Date().toLocaleDateString('sv-SE'))?.runs ?? 0}} / {{status.plan.max_runs}} 次</small>
-        <el-button v-if="custom && status.entry" link type="primary" :disabled="!!running" @click="openEntry">设置采集入口</el-button>
+        <el-button v-if="isAdmin && custom && status.entry" link type="primary" :disabled="!!running" @click="openEntry">设置采集入口</el-button>
       </div>
       <el-dialog v-model="editEntry" :title="platform+' · '+category" width="min(570px,94vw)">
         <p>填写 {{hd?'Home Depot /b/ 类目或 /s/ 搜索':'Lowe’s /pl/ 类目'}}首页地址，不含页码和筛选参数。留空恢复按 GIGA 类目名搜索。修改后保留历史商品，旧断点不再续采。</p>
@@ -289,10 +293,10 @@ onUnmounted(()=>window.clearInterval(timer))
       </div>
       <small class="limits">时长和次数填 0 表示不限。自动重试计入次数，手动采集单独计算。仅采集有评分且至少有 1 条评论的商品。</small>
       <div class="tools plan">
-        <el-button type="primary" :disabled="!online || busy || !at || !quantity || !limitsValid || !status.collection_limits"
+        <el-button type="primary" v-if="isAdmin" :disabled="!online || busy || !at || !quantity || !limitsValid || !status.collection_limits"
           @click="act('/plan',{at,quantity,daily:false,only_new:true,max_minutes:maxMinutes,max_runs:maxRuns,interval_minutes:intervalMinutes},'put')">{{status.plan.at?'更新计划':'启用计划'}}</el-button>
-        <el-button v-if="status.plan.at" :disabled="busy || !online" @click="act('/plan',{...status.plan,at:'',quantity:status.plan.quantity,daily:!!status.plan.daily,only_new:!!status.plan.only_new},'put')">停用计划</el-button>
-        <el-button type="primary" plain :disabled="busy || !online || !status.collection_limits || !!running || status.watch?.running || quota?.state==='冷却中'" @click="openManual">手动采集</el-button>
+        <el-button v-if="isAdmin && status.plan.at" :disabled="busy || !online" @click="act('/plan',{...status.plan,at:'',quantity:status.plan.quantity,daily:!!status.plan.daily,only_new:!!status.plan.only_new},'put')">停用计划</el-button>
+        <el-button type="primary" plain :disabled="busy || !online || !status.collection_limits || !!running || status.watch?.running || quota?.state==='冷却中'" v-if="!viewer" @click="openManual">手动采集</el-button>
       </div>
       <el-dialog v-model="manualOpen" title="手动采集" width="min(420px,94vw)" :close-on-click-modal="false">
         <div class="tools">本次采集数量 <el-input-number aria-label="本次采集数量" v-model="manualQuantity" :min="1" :max="100000" :precision="0"/> 件</div>
@@ -314,16 +318,16 @@ onUnmounted(()=>window.clearInterval(timer))
           <el-tag :type="row.state==='完成'?'success':isActive(row)?'primary':'warning'">{{recoveryLabel(row)}}</el-tag>
         </template></el-table-column>
         <el-table-column label="操作" width="210" align="right"><template #default="{row}">
-          <el-button v-if="quota?.hold===row.id" link type="primary" :disabled="busy || !!running || !online" @click="act('/daily-new/confirm?job='+row.id)">确认恢复并继续</el-button>
-          <el-button v-if="isActive(row)" link :disabled="busy || row.state==='暂停中'" @click="act('/jobs/'+row.id+'/pause')">暂停</el-button>
+          <el-button v-if="isAdmin && quota?.hold===row.id" link type="primary" :disabled="busy || !!running || !online" @click="act('/daily-new/confirm?job='+row.id)">确认恢复并继续</el-button>
+          <el-button v-if="!viewer && isActive(row)" link :disabled="busy || row.state==='暂停中'" @click="act('/jobs/'+row.id+'/pause')">暂停</el-button>
           <el-button v-else link type="primary" @click="openRecord(job===row.id?0:row.id)">{{job===row.id?'收起详情':'查看记录'}}</el-button>
-          <el-button v-if="!isActive(row) && ['已暂停','失败','中断','不完整'].includes(row.state) && row.quantity && row.can_resume!==false && !quota?.hold && !quota?.automatic" link type="primary" :disabled="busy || !!running || status.watch?.running" @click="act('/jobs/'+row.id+'/resume')">续采</el-button>
+          <el-button v-if="!viewer && !isActive(row) && ['已暂停','失败','中断','不完整'].includes(row.state) && row.quantity && row.can_resume!==false && !quota?.hold && !quota?.automatic" link type="primary" :disabled="busy || !!running || status.watch?.running" @click="act('/jobs/'+row.id+'/resume')">续采</el-button>
         </template></el-table-column>
       </el-table>
     </section>
     <section v-if="view==='重点监测'" class="box">
       <template v-if="rules">
-        <WatchSchedule v-model="rules" :hd="hd" :busy="busy" @save="act('/watch/rules',rules,'put')"/>
+        <WatchSchedule v-model="rules" :hd="hd" :busy="busy || !isAdmin" @save="act('/watch/rules',rules,'put')"/>
         <div class="tools">
           <b>监测列表 {{focus.items.length}} 件</b>
           <el-input-number v-model="batchSize" :min="1" :max="500" :precision="0"/>

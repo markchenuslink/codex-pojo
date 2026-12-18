@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import { user } from './team'
+const isAdmin = computed(()=>!user.value || user.value.role==='admin')
+const teamMode=import.meta.env.PROD
+import TeamMenu from './TeamMenu.vue'
 import {suppliersByName, points, scoreHint, readReport, report as supplierReport} from './supplierScores'
 import SupplierPanel from './components/SupplierPanel.vue'
 import ModelSettings from './components/ModelSettings.vue'
@@ -127,7 +131,8 @@ function switchMarket(value:string) {
 const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods],
   ['采集任务', Refresh],['重点监测',DataBoard],['规则选品', TrendCharts],['云仓匹配', Goods],['选品库', CollectionTag],
   ...(market.value==='hd' ? [['采集工具',Setting]] : []),
-  ['Listing 审核', EditPen], ['供应商', Shop], ['设置', Setting]] as any[])
+  ...(user.value?.role==='viewer'?[]:[['Listing 审核', EditPen]]), ['供应商', Shop],
+  ...(isAdmin.value?[['设置', Setting]]:[])] as any[])
 const isCategory = computed(() => categories.value.some(c => c.name === active.value))
 
 async function load() {
@@ -228,7 +233,8 @@ onUnmounted(() => clearInterval(captureTimer))
   <div class="app">
     <aside class="side">
       <div class="brand"><div class="mark">G</div><div><b>GIGA 选品中台</b><small>收藏夹 · 多类目管理</small></div></div>
-      <div class="env"><i></i>生产账号 · 全量收藏夹</div>
+      <TeamMenu v-if="teamMode" />
+      <div v-else class="env"><i></i>生产账号 · 全量收藏夹</div>
       <div class="navlabel">数据空间</div>
       <template v-for="[name, icon] in menu" :key="name">
         <template v-if="name==='采集任务'">
@@ -261,11 +267,11 @@ onUnmounted(() => clearInterval(captureTimer))
           </div>
         </div>
       </template>
-      <div class="sidefoot"><div class="avatar">M</div><div>本地工作区<small>SQLite · Windows</small></div></div>
+      <div v-if="!teamMode" class="sidefoot"><div class="avatar">M</div><div>本地工作区<small>SQLite · Windows</small></div></div>
     </aside>
 
     <main class="main">
-      <header><div class="crumb">GIGA 商品数据 <span>/</span> <b>{{ active === '采集任务' ? '采集任务 / ' + section : active }}</b></div><div class="header-right"><span class="status"><i></i>生产 API · {{ overview.products.toLocaleString() }} SKU</span><el-button type="primary" :icon="Refresh" :loading="busy" @click="sync">{{ busy ? '正在同步全量数据' : '同步全量库存' }}</el-button></div></header>
+      <header><div class="crumb">GIGA 商品数据 <span>/</span> <b>{{ active === '采集任务' ? '采集任务 / ' + section : active }}</b></div><div class="header-right"><span class="status"><i></i>生产 API · {{ overview.products.toLocaleString() }} SKU</span><el-button type="primary" v-if="isAdmin" :icon="Refresh" :loading="busy" @click="sync">{{ busy ? '正在同步全量数据' : '同步全量库存' }}</el-button></div></header>
       <section class="content">
         <LowesPanel v-if="active===platformTitle" :key="market+'|'+marketCategory" :hd="market==='hd'" :view="platformView"
           :category="marketCategory" :categories="categories" @category="chooseMarketCategory"/>
@@ -393,7 +399,7 @@ onUnmounted(() => clearInterval(captureTimer))
                     </p>
                   </div>
                 </template>
-              </el-table-column><el-table-column label="任务" width="106"><template #default="{row}">#{{row.id}} {{row.focus ? "重点监测" : ""}}</template></el-table-column><el-table-column label="采集时间（本机）" width="210"><template #default="s">{{ formatTime(s.row.created_at) }}</template></el-table-column><el-table-column prop="status" label="状态" width="110"/><el-table-column prop="count" label="本次商品" width="90"/><el-table-column label="当日进度" width="150"><template #default="{row}"><template v-if="row.daily_target">{{row.daily_count}} / {{row.daily_target}}<el-progress :percentage="Math.min(100,Math.floor(100*row.daily_count/row.daily_target))" :show-text="false"/></template><span v-else>—</span></template></el-table-column><el-table-column label="关联 GIGA 类目" width="220"><template #default="s"><el-select :model-value="s.row.giga_category || undefined" :disabled="s.row.status === '运行中'" filterable placeholder="未关联 · 点击选择" @click.stop @change="(value: string) => updateCaptureCategory(s.row, value)"><el-option v-for="c in categories" :key="c.name" :label="`${c.name} (${c.count})`" :value="c.name"/></el-select></template></el-table-column><el-table-column prop="url" label="平台类目" show-overflow-tooltip/><el-table-column prop="error" label="进度 / 原因" min-width="220" show-overflow-tooltip/><el-table-column label="操作" width="135"><template #default="s"><el-button v-if="s.row.status === '运行中' && s.row.can_resume" text type="warning" @click.stop="pauseCapture(s.row)">暂停</el-button><el-button v-if="(['失败', '不完整', '已暂停'].includes(s.row.status)) && s.row.can_resume" text type="primary" @click.stop="resumeCapture(s.row)">续采</el-button><el-button v-if="s.row.status === '失败' || s.row.status === '不完整'" text type="danger" @click.stop="deleteCapture(s.row)">删除</el-button></template></el-table-column></el-table>
+              </el-table-column><el-table-column label="任务" width="106"><template #default="{row}">#{{row.id}} {{row.focus ? "重点监测" : ""}}</template></el-table-column><el-table-column label="采集时间（本机）" width="210"><template #default="s">{{ formatTime(s.row.created_at) }}</template></el-table-column><el-table-column prop="status" label="状态" width="110"/><el-table-column prop="count" label="本次商品" width="90"/><el-table-column label="当日进度" width="150"><template #default="{row}"><template v-if="row.daily_target">{{row.daily_count}} / {{row.daily_target}}<el-progress :percentage="Math.min(100,Math.floor(100*row.daily_count/row.daily_target))" :show-text="false"/></template><span v-else>—</span></template></el-table-column><el-table-column label="关联 GIGA 类目" width="220"><template #default="s"><el-select :model-value="s.row.giga_category || undefined" :disabled="s.row.status === '运行中'" filterable placeholder="未关联 · 点击选择" @click.stop @change="(value: string) => updateCaptureCategory(s.row, value)"><el-option v-for="c in categories" :key="c.name" :label="`${c.name} (${c.count})`" :value="c.name"/></el-select></template></el-table-column><el-table-column prop="url" label="平台类目" show-overflow-tooltip/><el-table-column prop="error" label="进度 / 原因" min-width="220" show-overflow-tooltip/><el-table-column label="操作" width="135"><template #default="s"><el-button v-if="s.row.status === '运行中' && s.row.can_resume" text type="warning" @click.stop="pauseCapture(s.row)">暂停</el-button><el-button v-if="(['失败', '不完整', '已暂停'].includes(s.row.status)) && s.row.can_resume" text type="primary" @click.stop="resumeCapture(s.row)">续采</el-button><el-button v-if="s.row.status === '失败' || s.row.status === '不完整'" text type="danger" :disabled="!isAdmin" @click.stop="deleteCapture(s.row)">删除</el-button></template></el-table-column></el-table>
             </template>
           </template>
           <template v-if="active==='历史竞品查询' || (active==='采集任务' && section==='执行记录' && selectedCapture!=null)">

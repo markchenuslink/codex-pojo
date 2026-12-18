@@ -1,6 +1,7 @@
 import {api} from './api'
 let endpoint:Promise<string>|undefined
 async function discover(){
+ if(import.meta.env.PROD)return '/api'
  for(const port of [8000,8003]){
   const baseURL='http://127.0.0.1:'+port+'/api'
   try{
