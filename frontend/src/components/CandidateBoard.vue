@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
 import {Search,ArrowDown} from '@element-plus/icons-vue'
+import SupplierScore from './SupplierScore.vue'
+import {suppliersByName} from '../supplierScores'
 import ProductThumbnail from './ProductThumbnail.vue'
 import {candidate,compareCandidates,groups,type Candidate} from '../candidate'
 const props=defineProps<{items:any[],platform:string}>()
@@ -15,12 +17,16 @@ const money=(v:any)=>v==null?'—':'$'+Number(v).toFixed(2)
 const signed=(v:any)=>v==null?'—':(v>0?'+':'')+v
 const all=computed<Candidate[]>(()=>props.items.map(candidate))
 const counts=computed(()=>groups.map((_,i)=>all.value.filter(c=>c.group===i).length))
-const options=['优先级','匹配分','评论净增','售价差额','库存']
+const options=['优先级','匹配分','供应商综合分','评论净增','售价差额','库存']
 function metric(c:Candidate){
   switch(sort.value){
     case '匹配分':return c.best?.score
     case '评论净增':return c.row.metrics.delta
     case '售价差额':return c.spread
+    case '供应商综合分':{
+      const supplier=suppliersByName.value.get(c.best?.seller)
+      return supplier?.upper?null:supplier?.composite
+    }
     case '库存':return c.best?.stock
   }
 }
@@ -28,7 +34,7 @@ const results=computed(()=>{
   const q=query.value.trim().toLowerCase()
   return all.value.filter(c=>(filter.value<0||c.group===filter.value)
     &&(!only.value||c.best&&c.row.market.pressure==='竞争较低')
-    &&(!q||[c.row.id,c.row.title,...c.offers.flatMap(p=>[p.sku,p.name])].join(' ').toLowerCase().includes(q)))
+    &&(!q||[c.row.id,c.row.title,...c.offers.flatMap(p=>[p.sku,p.name,p.seller])].join(' ').toLowerCase().includes(q)))
     .sort((a,b)=>(metric(b)??-Infinity)-(metric(a)??-Infinity)||compareCandidates(a,b))
 })
 const shown=computed(()=>results.value.slice((page.value-1)*20,page.value*20))
@@ -45,13 +51,13 @@ function reset(){filter.value=-1;query.value='';only.value=false;sort.value='优
       </button>
     </div>
     <div class="controls">
-      <el-input v-model="query" clearable :prefix-icon="Search" aria-label="搜索竞品" placeholder="搜索标题、竞品编号或 SKU" style="width:248px"/>
+      <el-input v-model="query" clearable :prefix-icon="Search" aria-label="搜索竞品" placeholder="搜索标题、编号、SKU 或供应商" style="width:248px"/>
       <el-checkbox v-model="only">竞争较低且有货源</el-checkbox>
       <span class="count">{{results.length}} 件</span>
       <el-button link @click="reset">重置</el-button>
-      <el-select v-model="sort" aria-label="排序依据" style="width:152px"><el-option v-for="s in options" :key="s" :value="s" :label="s==='优先级'?'按优先级排序':s+'从高到低'"/></el-select>
+      <el-select v-model="sort" aria-label="排序依据" style="width:195px"><el-option v-for="s in options" :key="s" :value="s" :label="s==='优先级'?'按优先级排序':s+'从高到低'"/></el-select>
     </div>
-    <div class="grid headings"><span>对标建议</span><span>{{platform}} 参考商品</span><span>GIGA 建议核对货源</span><span>售价 − 供货价</span><span>监测与竞争</span><span>操作</span></div>
+    <div class="grid headings"><span>对标建议</span><span>{{platform}} 参考商品</span><span>GIGA 建议核对货源</span><span>云仓供应商</span><span>售价 − 供货价</span><span>监测与竞争</span><span>操作</span></div>
     <article v-for="c in shown" :key="c.row.id" :class="'level'+c.group">
       <div class="grid record">
         <div class="decision">
@@ -77,6 +83,7 @@ function reset(){filter.value=-1;query.value='';only.value=false;sort.value='优
           </div>
         </div>
         <span v-else>未找到匹配 SKU</span>
+        <div class="vendor"><SupplierScore v-if="c.best" :seller="c.best.seller"/><span v-else>—</span></div>
         <div class="gap">
           <b :class="{negative:c.spread!=null&&c.spread<=0}">{{money(c.spread)}}</b>
           <small v-if="c.spread!=null">未扣运费及平台费</small>
@@ -108,7 +115,7 @@ button{cursor:pointer;font:inherit}
 .tiers button[aria-pressed=true],.tiers button:hover{border-color:var(--tone);background:var(--tint)}
 .controls{display:flex;align-items:center;flex-wrap:wrap;gap:14px;padding:16px 0}
 .count{margin-left:auto}
-.grid{display:grid;grid-template-columns:1fr 2.65fr 2.1fr 1.12fr 1.62fr 88px;align-items:center;gap:15px;padding:16px 14px}
+.grid{display:grid;grid-template-columns:1fr 2.48fr 2fr 1.14fr 1.08fr 1.56fr 88px;align-items:center;gap:15px;padding:16px 14px}
 .headings{background:#f1f5fa;color:#455975;font-weight:600;padding-block:12px;border-radius:7px}
 .headings span:last-child{text-align:center}
 article{border-bottom:1px solid #e5ebf3}
@@ -133,14 +140,14 @@ meter::-webkit-meter-optimum-value{background:#4774d6}
 .more[aria-expanded=true] .el-icon{transform:rotate(180deg)}
 .el-pagination{margin:18px 0 0;justify-content:flex-end}
 @container(max-width:1170px){
-.grid{grid-template-columns:100px 2fr 1.75fr 106px 145px 82px;gap:10px;padding-inline:8px}
+.grid{grid-template-columns:88px 2fr 1.75fr 105px 100px 133px 82px;gap:10px;padding-inline:8px}
 .pair{gap:7px}.pair :deep(.thumbnail-button),.pair :deep(.thumb-empty){width:54px;height:58px}
 .tiers button{padding:10px}
 }
 @container(max-width:950px){
 .headings{display:none}.record{grid-template-columns:1fr 1fr;gap:14px}
 .decision,.actions{grid-column:1/-1;display:flex;align-items:center;gap:12px}
-.more{margin:0}.gap:before{content:'售价 − 供货价'}.tiers button{flex-direction:column}.tiers span:before{display:none}
+.more{margin:0}.signals{grid-column:1/-1}.gap:before{content:'售价 − 供货价'}.tiers button{flex-direction:column}.tiers span:before{display:none}
 }
 @container(max-width:560px){.tiers{grid-template-columns:repeat(3,1fr)}.record{grid-template-columns:1fr}.count{margin-left:0}}
 </style>

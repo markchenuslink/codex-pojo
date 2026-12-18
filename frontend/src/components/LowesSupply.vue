@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SupplierScore from './SupplierScore.vue'
 import CandidateBoard from './CandidateBoard.vue'
 import ProductThumbnail from './ProductThumbnail.vue'
 import { computed, ref } from 'vue'
@@ -63,6 +64,7 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
         <template #reference><el-button link type="primary">如何判断优先级？</el-button></template>
         <b>优先核对条件</b>
         <p>竞争较低、匹配 ≥80 分、无已知规格差异、售价高于供货价，至少两个有效日且评论和评分未回落。此分组仅供复核，不改变入库条件。</p>
+        <p>供应商综合分按 GIGA 评分 60% 和库存活跃度 40% 计算。按综合分排序时，仅有上限或缺分的货源排在已知分数之后。供应商评分不影响默认优先级。</p>
         <p>在返回的货源中先选正价差，再按差异少、匹配分高、价差大、库存多排序。组内先看动销达标、评论净增、匹配分、有效天数，再看相似款少和价差大。</p>
     <p v-if="!library">{{category}} 可匹配云仓商品 {{data.stock}} 件。<template v-if="custom">按标题词、尺寸和颜色比对，排除已知尺寸或颜色不相符的商品。至少两项相符且得分 ≥65，需人工复核。</template><template v-else>按宽度 ±1 英寸、盆数、安装方式与台面筛选，至少两项属性相符且匹配分 ≥65。规格来自标题或链接，款式和尺寸需复核。</template></p>
     <p v-if="!library">可比样本为规格可比、价格区间与参考价 ±25% 重叠且有评分和评论的 {{platform}} 商品。相似款还需规格 ≥65 分、起售价差 ≤10%、评论数差 ≤20%、评分差 ≤0.3 分。至少 {{data.rules.min_peers}} 件可比样本且相似款不超过 {{data.rules.max_similar}} 件才标记竞争较低。评论和评分变化仅作动销参考。</p>
@@ -82,6 +84,7 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
         <h3>商品是否可替代</h3>
         <a :href="review[sourceKey].url" target="_blank" rel="noopener">{{platform}} #{{review[sourceKey].id}} · {{review[sourceKey].title}} ↗</a>
         <p>GIGA {{review.evidence.match.sku}} · {{review.evidence.match.name}}</p>
+        <SupplierScore :seller="review.giga?.seller??review.evidence.match.seller"/>
         <div class="offer"><img v-if="review[sourceKey].image" :src="review[sourceKey].image" :alt="platform+' 商品'"  referrerpolicy="no-referrer"/><img v-if="review.evidence.match.image_url" :src="review.evidence.match.image_url" alt="GIGA 商品" referrerpolicy="no-referrer"/></div>
         <p>规则匹配 {{review.evidence.match.score}} 分 · 推断相符 {{review.evidence.match.matches.join('、')}}。差异 {{review.evidence.match.differences.join('、')||'未检出，仍需核实双方详情'}}。</p>
         <h3>是否有销售潜力</h3>
@@ -107,8 +110,9 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
         </div>
       </template></el-table-column>
       <el-table-column label="GIGA 货源" min-width="300"><template #default="{row}">
-        <b>{{row.sku}}</b> · {{row.product?.seller}}<br/>{{row.product?.name || row.references[0].match.name}}
+        <b>{{row.sku}}</b><br/>{{row.product?.name || row.references[0].match.name}}
       </template></el-table-column>
+      <el-table-column label="云仓供应商" width="168"><template #default="{row}"><SupplierScore :seller="row.product?.seller??row.references[0].match.seller"/></template></el-table-column>
       <el-table-column label="供货价" width="110"><template #default="{row}">{{money(row.product?.cost)}}</template></el-table-column>
       <el-table-column label="供应商可用" width="115"><template #default="{row}">{{row.product?.stock??'不可用'}}</template></el-table-column>
       <el-table-column :label="platform+' 参考'"  min-width="170"><template #default="{row}">
@@ -122,7 +126,8 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
           <div v-for="p in row.market.offers" :key="p.sku" class="offer">
             <el-button link type="primary" @click="inspect(row,p)">复核依据</el-button>
             <img v-if="p.image_url" :src="p.image_url" loading="lazy" referrerpolicy="no-referrer"/>
-            <div><b>{{p.sku}} · <template v-if="!custom">{{p.width}} 英寸 · </template>{{p.score}} 分</b>　{{p.seller}}　{{money(p.cost)}}　库存 {{p.stock}}<br/>{{p.name}}
+            <div><b>{{p.sku}} · <template v-if="!custom">{{p.width}} 英寸 · </template>{{p.score}} 分</b>　{{money(p.cost)}}　库存 {{p.stock}}<br/>{{p.name}}
+              <SupplierScore :seller="p.seller"/>
               <p>相符　{{p.matches.join('、')}}　{{p.differences.length?'差异　'+p.differences.join('、'):''}}</p>
             </div>
           </div>
