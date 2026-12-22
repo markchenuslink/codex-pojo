@@ -55,6 +55,7 @@ def retry_schedule(row):
     """Bound automatic retries to ordinary list failures with a dated checkpoint."""
     if not row or '手动暂停' in row.error: return None
     cp=json.loads(row.checkpoint or '{}')
+    if cp.get('provider')=='topapi': return None
     if not cp.get('url') or cp.get('mode')!='new': return None
     if (row.status in ('失败','不完整') and cp.get('daily_new')
             and (cp.get('runtime_failed_at') or '[PAGE_RUNTIME_CHANGED]' in row.error)
@@ -191,7 +192,7 @@ def tick(recover_id=None):
             if db.scalar(select(c.Capture.id).where(c.Capture.status.in_(['运行中','暂停中']))): return
             monitor=db.get(focus.Plan,1)
             if monitor and monitor.queued: return
-            cp=dict(category='bathroom-vanities',mode='new',daily_new=True,day=str(now.date()),
+            cp=dict(provider=c.hd_topapi.provider(),category='bathroom-vanities',mode='new',daily_new=True,day=str(now.date()),
                     daily_target=state['left'],monitor=True,url=c.VANITY_SEARCH)
             config=limits(db)
             cp['max_minutes']=config.max_minutes
@@ -202,6 +203,7 @@ def tick(recover_id=None):
                 failed=db.get(c.Capture,state['automatic'])
                 plan.acknowledged=max(plan.acknowledged,failed.id)
                 prior=json.loads(failed.checkpoint)
+                cp['provider']=prior.get('provider','ziniao')
                 cp['resumed_from']=failed.id
                 cp['backoffs']=prior.get('backoffs',0)
                 cp['page_retries']=prior.get('page_retries',0)
@@ -230,7 +232,9 @@ def tick(recover_id=None):
                         cp['backoffs']=old['backoffs']
                     cp.update(batch=1,pages=0,batch_added=0,added=0,empty_batches=0,retries=0)
             cp.setdefault('cycle',1)
-            if recover_id: cp['restart_pending']=True
+            if recover_id:
+                cp['provider']=json.loads(old_row.checkpoint).get('provider','ziniao')
+                cp['restart_pending']=True
             row=c.Capture(store_id='27090304716803',session_id='',target_id='',giga_category=focus.CATEGORY,
                 checkpoint=json.dumps(cp),created_at=datetime.now(timezone.utc).isoformat(),
                 status='运行中',url=cp['url'],error='每日新品 · 正在启动')

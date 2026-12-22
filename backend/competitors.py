@@ -2,7 +2,7 @@
 import base64
 import json
 import logging
-from backend import store_cleanup
+from backend import store_cleanup, hd_topapi
 import os
 import re
 import shutil
@@ -559,6 +559,7 @@ def read_listing(store, session, target, url):
 from backend.collection_limits import Duration, reviewed
 
 class CategoryRequest(Duration):
+    provider: Literal["topapi","ziniao"] | None = None
     mode: Literal['daily','new','run'] = 'daily'
     daily_target: int = Field(default=0, ge=0, le=100000)
     category: str
@@ -1388,6 +1389,8 @@ def run_category(capture_id, category):
                 seen = quota_state(db,row,checkpoint)
                 if seen is None: return
                 checkpoint['retries'] = 0
+            if checkpoint.get("provider") == "topapi":
+                return hd_topapi.collect(db,row,checkpoint,items,seen if checkpoint.get("daily_target") else set(items))
             ensure_client()
             session = nested(cli('session', 'start', '--agent', 'codex', '--model', 'gpt-6',
                                  '--summary', 'Home Depot 浴室柜类目采集'), 'cli_session_id')
@@ -1537,6 +1540,11 @@ def run_category(capture_id, category):
 
 @router.post('/category-runs')
 def create_category_run(req: CategoryRequest):
+    provider = req.provider or hd_topapi.provider()
+    if provider not in ("topapi","ziniao"):
+        raise HTTPException(400,"HD_CAPTURE_PROVIDER 只能是 topapi 或 ziniao")
+    if provider=="topapi" and not hd_topapi.token():
+        raise HTTPException(400,"TopAPI 未配置 APIFY_TOKEN，请设置后重启后端，或选择紫鸟")
     if req.daily_target and (req.category != 'bathroom-vanities' or req.details_only): raise HTTPException(400,'每日目标仅适用于浴室柜批量搜索')
     if req.category not in CATEGORIES: raise HTTPException(400, '请选择有效的浴室柜子类目')
     validate_category_mapping(req.category, req.giga_category)
@@ -1545,7 +1553,7 @@ def create_category_run(req: CategoryRequest):
     if not lock.acquire(blocking=False): raise HTTPException(409, '已有采集任务运行中')
     try:
         with SessionLocal() as db:
-            initial = {'category': req.category, 'branch_index': 0, 'branch_ids': [], 'count_mismatch': False, 'url': partition_url or CATEGORIES['with-tops' if req.category == 'bathroom-vanities' else req.category][1], 'partition_url': partition_url, 'visited': [], 'page_number': 0, 'expected_start': 1, 'initial_total': None}
+            initial = {'provider': provider, 'category': req.category, 'branch_index': 0, 'branch_ids': [], 'count_mismatch': False, 'url': partition_url or CATEGORIES['with-tops' if req.category == 'bathroom-vanities' else req.category][1], 'partition_url': partition_url, 'visited': [], 'page_number': 0, 'expected_start': 1, 'initial_total': None}
             if req.category == 'bathroom-vanities':
                 initial.update(monitor=True, details_only=req.details_only)
                 if req.daily_target and not req.details_only:

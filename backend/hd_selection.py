@@ -32,6 +32,7 @@ class Pick(c.Base):
 from backend.collection_limits import Duration, ScheduleLimits
 
 class Run(Duration):
+    provider: str | None = Field(None,pattern="^(topapi|ziniao)$")
     quantity: int = Field(24,ge=1,le=100000)
     daily: bool = False
     only_new: bool = False
@@ -107,7 +108,7 @@ def status():
         if daily and daily.at:
             daily_status=hd_daily.progress(db,daily,datetime.now())
             schedule=schedule.model_copy(update=dict(at=daily.at,quantity=daily.target,only_new=True))
-        result=dict(collection_limits=True,daily_new=daily_status,count=len(ids),today=len(today),jobs=rows[:50],plan=schedule.model_dump(),
+        result=dict(**c.hd_topapi.info(),collection_limits=True,daily_new=daily_status,count=len(ids),today=len(today),jobs=rows[:50],plan=schedule.model_dump(),
                     watching=list(set(json.loads(plan.members))|set(db.scalars(select(Pick.pid)))),bookmarks=len(json.loads(cfg.favorites)),
                     picks=len(set(db.scalars(select(Pick.sku)))),
                     watch=dict(running=bool(running),queued=plan.queued,message=running.error if running else plan.message))
@@ -285,7 +286,7 @@ def stop():
 def launch(req:Run):
     if req.daily and req.only_new: raise HTTPException(400,'只采新品不能与今日累计同时启用')
     return c.create_category_run(c.CategoryRequest(category='bathroom-vanities',giga_category=focus.CATEGORY,
-        daily_target=req.quantity,max_minutes=req.max_minutes,mode='new' if req.only_new else 'daily' if req.daily else 'run'))
+        provider=req.provider,daily_target=req.quantity,max_minutes=req.max_minutes,mode='new' if req.only_new else 'daily' if req.daily else 'run'))
 
 
 router.post('/jobs/{capture_id}/pause')(c.pause_capture)

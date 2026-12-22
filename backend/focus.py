@@ -268,7 +268,7 @@ def tick():
                 plan.message='今日无待采商品'
                 db.commit()
                 return
-            cp = dict(category='bathroom-vanities',focus=True,pending=ids,url=c.HOME,failed=[],size=len(ids))
+            cp = dict(provider=c.hd_topapi.provider(),category='bathroom-vanities',focus=True,day=today,pending=ids,url=c.HOME,failed=[],size=len(ids))
             row = c.Capture(store_id='27090304716803',session_id='',target_id='',giga_category=CATEGORY,
                             checkpoint=json.dumps(cp),created_at=datetime.now(timezone.utc).isoformat(),
                             status='运行中',url=c.HOME,error='重点监测 · 正在启动')

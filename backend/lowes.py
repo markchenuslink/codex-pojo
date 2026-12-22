@@ -1,7 +1,7 @@
 """Lowe's buyer listings. No imports of the Home Depot app, DB or scheduler."""
 import asyncio
 import logging
-from backend import store_cleanup
+from backend import store_cleanup, hd_topapi
 from backend import lowes_watch as watch
 import base64
 import json
@@ -207,6 +207,8 @@ def collect(job, quantity, daily=False, attempt=0):
         if remaining<=0:
             state(job,'完成','今日已达目标，无需重复采集')
             return
+        if scope.hd() and json.loads(task["quality"] or "{}").get("provider")=="topapi":
+            return hd_topapi.scoped(task,root_url,seen,remaining)
         store,name=store_info()
         session = nested(cli('session','start','--agent','codex','--model','gpt-6',
                              '--summary',name+' '+scope.category()+' 买家页采集'),'cli_session_id')
@@ -331,6 +333,7 @@ def schedule_next(job,task,message,reset=False):
 
 
 class Run(Duration):
+    provider: str | None = Field(None,pattern="^(topapi|ziniao)$")
     quantity: int = Field(ge=1,le=100000)
     daily: bool = False
     only_new: bool = False
@@ -340,7 +343,7 @@ class Plan(Run,ScheduleLimits):
     at: str = Field(pattern=r'^(?:[01]\d|2[0-3]):[0-5]\d$|^$')
 
 
-def start(quantity, daily=False, day=None, only_new=False, max_minutes=0):
+def start(quantity, daily=False, day=None, only_new=False, max_minutes=0, provider=None):
     if daily and only_new: raise HTTPException(400,'新品任务请按本次新增数量执行')
     if not mutex().acquire(False): raise HTTPException(409,'当前店铺已有采集任务')
     try:
@@ -355,6 +358,9 @@ def start(quantity, daily=False, day=None, only_new=False, max_minutes=0):
                 db.execute('UPDATE plan SET last=? WHERE id=1',(day,))
             job = db.execute("INSERT INTO jobs(started,quantity,daily,only_new,state) VALUES(?,?,?,?,'采集中')",
                              (datetime.now().isoformat(timespec='seconds'),quantity,daily,only_new)).lastrowid
+            if scope.hd():
+                selected=provider or hd_topapi.provider()
+                db.execute("UPDATE jobs SET quality=? WHERE id=?",(json.dumps(dict(provider=selected)),job))
             if day:
                 config=db.execute('SELECT * FROM plan WHERE id=1').fetchone()
                 max_minutes=config['max_minutes']
@@ -414,7 +420,9 @@ routes=APIRouter()
 
 @routes.post('/jobs')
 def launch(req:Run):
-    return start(req.quantity,req.daily,only_new=req.only_new,max_minutes=req.max_minutes)
+    if scope.hd() and (req.provider or hd_topapi.provider())=="topapi" and not hd_topapi.token():
+        raise HTTPException(400,"TopAPI 未配置 APIFY_TOKEN，请配置或切换紫鸟")
+    return start(req.quantity,req.daily,only_new=req.only_new,max_minutes=req.max_minutes,provider=req.provider)
 
 
 @routes.post('/jobs/{job}/resume')
@@ -483,7 +491,7 @@ def pick(pid:str, selected:bool):
 @routes.get('/status')
 def status():
     with database() as db:
-        return dict(collection_limits=True,category=scope.category(),entry=source(db),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
+        return dict(**(hd_topapi.info() if scope.hd() else {}),collection_limits=True,category=scope.category(),entry=source(db),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
                     watch=dict(db.execute('SELECT running,queued,message FROM watch_config').fetchone()),
                     watching=[r[0] for r in db.execute('SELECT pid FROM watchlist')],
                     today=len(today_ids(db,str(datetime.now().date()))),

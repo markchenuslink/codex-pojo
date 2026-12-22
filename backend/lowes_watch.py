@@ -3,7 +3,7 @@ import base64
 import json
 import math
 import sqlite3
-from backend import store_cleanup, market_scope as scope
+from backend import store_cleanup, market_scope as scope, hd_topapi
 from backend import lowes_selection as selection
 import threading
 import time
@@ -180,6 +180,10 @@ def run(database,guard):
         if not todo:
             message='今日无待测商品'
             return
+        if scope.hd():
+            if hd_topapi.provider()=="topapi":
+                message=hd_topapi.watch(database,todo,day,record)
+                return
         session=nested(cli('session','start','--agent','codex','--model','gpt-6',
                            '--summary',NAME+' '+scope.category()+' 五日重点监测'),'cli_session_id')
         store_cleanup.barrier()

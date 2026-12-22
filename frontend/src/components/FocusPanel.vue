@@ -47,7 +47,7 @@ async function action(name:string,id='') {
     } else await api.post(root+'/'+name,null,{params:{pid:id}})
     if (name==='add'||name==='fill') {tab.value='watched';pid.value=''}
     await load()
-    ElMessage.success(name==='queue'?'已排队，紫鸟空闲后执行':name==='rules'?'规则已保存并重新评估':'重点监测已更新')
+    ElMessage.success(name==='queue'?'已排队，采集服务空闲后执行':name==='rules'?'规则已保存并重新评估':'重点监测已更新')
   } catch(e) {fail(e);ElMessage.error(error.value)}
   finally {saving.value=false}
 }

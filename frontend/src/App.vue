@@ -46,6 +46,7 @@ async function runCandidates() {
   try { selectionResult.value = (await api.get('/selection/candidates', {params:{category: 'Bathroom Vanities'}})).data }
   catch (e: any) { captureError.value = e.response?.data?.detail || e.message } finally { selectionBusy.value = false }
 }
+const hdSource = ref("topapi")
 const clientState = ref<any>(null)
 async function loadClientStatus() { try { clientState.value = (await api.get('/competitors/client-status')).data } catch { clientState.value = { state: 'error', message: '无法检查紫鸟客户端' } } }
 const vanityOpen = ref(false), vanityItem = ref<any>(null), vanityFields = ref<Record<string, string>>({}), vanityError = ref('')
@@ -101,7 +102,7 @@ async function loadCaptureItems() { try { if (active.value === '历史竞品查�
 async function selectCapture(row: any) { selectedCapture.value = row.id; capturePageNo.value = 1; await loadCaptureItems() }
 async function capturePage(detailsOnly = false) {
   captureBusy.value = true; captureError.value = ''
-  try { const r = await api.post('/competitors/category-runs', { category: 'bathroom-vanities', details_only: detailsOnly, daily_target: detailsOnly ? 0 : scheduleForm.daily_target, giga_category: detailsOnly ? 'Bathroom Vanities' : scheduleForm.giga_category }); section.value = '执行记录'; selectedCapture.value = r.data.id; capturePageNo.value = 1; await loadCaptures(); await loadCaptureItems() }
+  try { const r = await api.post('/competitors/category-runs', { category: 'bathroom-vanities', provider: hdSource.value, details_only: detailsOnly, daily_target: detailsOnly ? 0 : scheduleForm.daily_target, giga_category: detailsOnly ? 'Bathroom Vanities' : scheduleForm.giga_category }); section.value = '执行记录'; selectedCapture.value = r.data.id; capturePageNo.value = 1; await loadCaptures(); await loadCaptureItems() }
   catch (e: any) { captureError.value = e.response?.data?.detail || e.message }
   finally { captureBusy.value = false }
 }
@@ -177,7 +178,7 @@ function selectMenu(name: string) {
   if (name === '采集任务') treeOpen.value = false
   if (name === '全部产品') { treeOpen.value = !treeOpen.value; active.value = '全部产品'; filters.category = ''; page.value = 1; q.value = ''; loadProducts(); return }
   active.value = name
-  if (name === '采集任务' || name === '历史竞品查询') { openCaptures(); if (name === '采集任务') { loadSchedules(); loadClientStatus() } }
+  if (name === '采集任务' || name === '历史竞品查询') { openCaptures(); if (name === '采集任务') { loadSchedules(); if(hdSource.value==="ziniao") loadClientStatus() } }
   if (name === '总览') { filters.category = ''; page.value = 1; loadProducts() }
 }
 function applyFilters() { active.value = '全部产品'; page.value = 1; loadProducts() }
@@ -333,7 +334,7 @@ onUnmounted(() => clearInterval(captureTimer))
         </template>
         <template v-else-if="active === '采集任务' || active === '历史竞品查询'">
           <template v-if="active==='采集任务'">
-            <div v-if="running && section!=='执行记录'" class="runline"><b>任务 #{{running.id}} · {{running.status}}</b><span>{{running.error || '正在连接紫鸟'}}</span><el-button link type="primary" @click="openSection('执行记录')">查看进度 →</el-button></div>
+            <div v-if="running && section!=='执行记录'" class="runline"><b>任务 #{{running.id}} · {{running.status}}</b><span>{{running.error || '正在启动采集'}}</span><el-button link type="primary" @click="openSection('执行记录')">查看进度 →</el-button></div>
             <el-alert v-if="!supported && section!=='执行记录'" title="此类目可查看已关联的数据。尚未设置 Home Depot 采集入口，暂不能启动任务。" type="info" :closable="false"/>
 
             <MonitorPanel v-if="section==='每日监控'" :key="scope" :category="scope" :busy="!supported || captureBusy || !!running" @history="showHistory" @repair="capturePage(true)" />
@@ -356,16 +357,16 @@ onUnmounted(() => clearInterval(captureTimer))
           <template v-if="active === '采集任务'">
             <template v-if="section==='采集计划' && supported">
               <div class="launch">
-                <div><h2>紫鸟 · 每日去重采集</h2><p>从首页进入 Bathroom Vanities 搜索结果，轮流扫描带台面、不带台面与已保存分区，每个入口最多 29 页。</p></div>
+                <div><h2>Home Depot · 每日去重采集</h2><el-radio-group v-model="hdSource" @change="hdSource==='ziniao' && loadClientStatus()"><el-radio value="topapi">TopAPI</el-radio><el-radio value="ziniao">紫鸟（备用）</el-radio></el-radio-group></div>
                 <span>每天累计</span><el-input-number v-model="scheduleForm.daily_target" :min="1" :max="100000" :precision="0" :step="100" /><span>个不同商品 ID</span>
                 <el-button type="primary" :disabled="!!running || captureBusy || !scheduleForm.daily_target"  :loading="captureBusy" @click="capturePage()">立即采集</el-button>
                 <span v-if="running">任务 #{{running.id}} {{running.status}}，请在执行记录查看进度</span>
-                <p style="width:100%">立即采集和下方定时计划共用此目标。按本机自然日累计，已采 ID 不重复写入。页码错位、识别偏少或超时先回首页重试 2 次，仍失败时每个任务最多重启一次当前紫鸟店铺浏览器，可能中断该店铺其他标签页。拒绝访问、验证、连续 2 轮无新增或达到 10 轮时暂停。</p>
+                <p style="width:100%">选择仅用于本次手动采集和补采。TopAPI 按返回商品计费，受单次费用上限、去重和评价筛选影响，实际入库可能少于目标。</p>
               </div>
-            <div class="filter-bar" style="margin-top:16px"><span>紫鸟客户端：{{ clientState?.message || '正在检查' }}</span><el-button size="small" @click="loadClientStatus">重新检查</el-button><span>采集时如未启动会自动启动；未登录时请在紫鸟窗口选择企业登录。</span></div>
+            <div v-if="hdSource==='ziniao'" class="filter-bar" style="margin-top:16px"><span>紫鸟客户端：{{ clientState?.message || '正在检查' }}</span><el-button size="small" @click="loadClientStatus">重新检查</el-button><span>采集时如未启动会自动启动；未登录时请在紫鸟窗口选择企业登录。</span></div>
 
 
-            <div class="sectionhead" style="margin-top:24px"><div><h2>定时采集计划</h2><p>按电脑本地时间每天执行一次；后端、电脑和紫鸟客户端需保持运行。错过的日期不补跑。</p></div></div>
+            <div class="sectionhead" style="margin-top:24px"><div><h2>定时采集计划</h2><p>按电脑本地时间每天执行一次；采集方式按后端配置执行，默认 TopAPI，需保持后端运行。错过的日期不补跑。</p></div></div>
             <div class="filter-bar"><el-checkbox v-model="startNow">立即开始（下次调度执行）</el-checkbox><el-date-picker v-if="!startNow" v-model="scheduleForm.start_at" type="datetime" value-format="YYYY-MM-DD[T]HH:mm:ss" placeholder="首次执行时间" style="width:220px"/><span>连续</span><el-input-number v-model="scheduleForm.days" :min="1" :max="365" :precision="0" style="width:110px"/><span>天</span><el-button type="primary" :loading="scheduleBusy" :disabled="(!startNow && !scheduleForm.start_at) || !scheduleForm.days || !scheduleForm.giga_category || !scheduleForm.daily_target" @click="saveSchedule">创建计划</el-button></div>
             <el-table :data="schedules" stripe><el-table-column prop="id" label="计划" width="70"/><el-table-column label="平台" width="130"><template #default>Home Depot</template></el-table-column><el-table-column prop="giga_category" label="GIGA 类目" width="170"/><el-table-column label="平台类目" width="200"><template #default="s">{{ categoryLabel(s.row.category) }}</template></el-table-column><el-table-column prop="next_run" label="下次执行（本机时间）" width="210"/><el-table-column label="每日目标" width="95"><template #default="s">{{s.row.daily_target || "分区扫描"}}</template></el-table-column><el-table-column prop="remaining_days" label="剩余天数" width="100"/><el-table-column label="状态" width="100"><template #default="s">{{ s.row.enabled ? '启用中' : '已结束' }}</template></el-table-column><el-table-column prop="last_message" label="最近状态" min-width="170"/><el-table-column label="操作" width="80"><template #default="s"><el-button v-if="s.row.enabled" text type="danger" @click="stopSchedule(s.row.id)">停止</el-button></template></el-table-column></el-table>
             </template>
