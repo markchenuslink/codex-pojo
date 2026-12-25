@@ -24,7 +24,7 @@ async function collect(job){
   const [origin,path,func]=rules[job.kind]
   if(url.origin!==origin || !path.test(url.pathname) || url.username || url.password) throw Error('目标地址无效')
   denied=0
-  const tab=await chrome.tabs.create({url:'about:blank',active:false})
+  const tab=await chrome.tabs.create({url:'about:blank',active:true})
   active=tab.id
   try {
     await chrome.tabs.update(active,{url:job.url})
@@ -38,7 +38,14 @@ async function collect(job){
       const actual=new URL(current.url)
       if(actual.origin!==origin || !path.test(actual.pathname))throw Error('页面跳转到目标之外')
       if(current.status==='loading' && Date.now()-start<12000)continue
-      const [frame]=await chrome.scripting.executeScript({target:{tabId:active},func,args:[job.offset]})
+      let frame
+      try {
+        [frame]=await chrome.scripting.executeScript({target:{tabId:active},func,args:[job.offset]})
+      } catch(e) {
+        // 切换排序会刷新页面，旧框架消失时等下一轮；受限状态仍由循环开头检查
+        if(/Frame with ID 0 was removed|No frame with id 0/i.test(e.message))continue
+        throw e
+      }
       const r=frame?.result
       if(!r)continue
       if(r.blocked || r.nav?.challenge || r.nav?.denied || /访问受限|验证/.test(r.error||''))return {blocked:true}
@@ -48,7 +55,17 @@ async function collect(job){
       } else if(job.kind==='lowes'){
         if(r.popular && r.rows?.length){
           const expected=r.total?Math.min(24,r.total-job.offset):24
-          if(r.rows.length>=expected || (!r.total && Date.now()-start>25000))return {result:r}
+          const priced=r.rows.filter(x=>x.price!=null).length/r.rows.length
+          const ids=r.rows.map(x=>x.id).join()
+          // 卡片先出现、价格后加载：多数有价且连续两次商品一致才算就绪
+          // 有些商品本来就不显示价格：初始数据已对上全部商品且价格数连续 3 次不变，也算就绪
+          r.same=ids===last.ids && priced===last.priced?(last.same||0)+1:0
+          const settled=r.described>=r.rows.length && r.same>=3
+          const ready=ids===last.ids && (priced>=0.9 || priced>=0.5 && (settled || Date.now()-start>40000))
+          r.ids=ids
+          r.priced=priced
+          if(!ready)r.waiting='等待 Lowe’s 价格加载'
+          else if(r.rows.length>=expected || (!r.total && Date.now()-start>25000))return {result:r}
         }
       } else if(r.id && r.rating!=null && r.reviews!=null && r.price!=null)return {result:r}
       last=r
@@ -65,10 +82,12 @@ async function collect(job){
 async function poll(){
   if(busy)return
   busy=true
+  let idle=Date.now()
   try{
     for(;;){
       let job
-      try{job=await post('take',{})}catch{return}
+      // 后端两页之间会关闭端口；空闲 60 秒内每秒询问，避免等下一次 30 秒闹钟
+      try{job=await post('take',{});idle=Date.now()}catch{if(Date.now()-idle>60000)return;await wait(1000);continue}
       let body
       try{body=await collect(job)}catch(e){body={error:e.message}}
       await post('done',{id:job.id,...body})

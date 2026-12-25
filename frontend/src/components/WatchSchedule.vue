@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { ArrowDown, ArrowUp, Clock } from '@element-plus/icons-vue'
 const rules=defineModel<Record<string,any>>({required:true})
-defineProps<{busy:boolean,hd?:boolean}>()
+defineProps<{busy:boolean,hd?:boolean,hot?:boolean}>()
 defineEmits<{save:[]}>()
 const open=ref(false)
 const fields=[
@@ -14,7 +14,8 @@ const fields=[
   {key:'swing',label:'价格波动 ≤ (%)',max:500},
   {key:'daily_limit',label:'单日涨跌幅 ≤ (%)',max:500},
   {key:'min_peers',label:'最少可比款',min:3,max:500,integer:true},
-  {key:'max_similar',label:'最多相似款',max:500,integer:true}
+  {key:'max_similar',label:'最多相似款',max:500,integer:true},
+  {key:'detail_limit',label:'每天补查详情 ≤',max:200,integer:true}
 ]
 const digits=(n:number)=>String(n).padStart(2,'0')
 function setTime(index:number,value:string){
@@ -44,7 +45,7 @@ function setTime(index:number,value:string){
           <el-input-number v-model="rules[f.key]" :aria-label="f.label" :min="f.min??0" :max="f.max" :step="f.step??1" :precision="f.integer?0:undefined"/>
         </div>
       </div>
-      <small>按本机自然日取一次详情，缺测会中断连续天数。第 5 天起滚动评估，评论数不能回落。价格波动按最高价与最低价的差除以首日价格计算。入库后停止监测。{{hd?'详情无数据时重试一次，遇到 403 时暂停。':''}}</small>
+      <small>{{hot?'每天读 4 页热门榜（'+(hd?'4 星以上':'第三方卖家')+'，全部及 24/30/36 英寸），自动加入评分和评论达标的非自有品牌款，同款只留一个。掉出榜单的商品按上限补查详情。':'按本机自然日取一次详情，'}}缺测会中断连续天数。第 5 天起滚动评估，评论数不能回落。价格波动按最高价与最低价的差除以首日价格计算。入库后停止监测。{{hd?'详情无数据时重试一次。':''}}遇到 403 或验证立即停止，同一网站 1 小时内不再打开。</small>
     </div>
   </div>
 </template>

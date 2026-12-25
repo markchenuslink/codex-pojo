@@ -1,19 +1,56 @@
 """Single-flight local transport for the installed Chrome extension."""
 import json
+import random
 import secrets
 import socket
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
 from backend.public_browser import AccessBlocked, Reader
 
 ADDRESS = ("127.0.0.1", 18765)
 ORIGIN = "chrome-extension://pkfehpcjfojhoicokjhhcndimopaadlp"
+GAP = (8, 12)          # 同一站点两页之间的随机间隔（秒）
+COOLDOWN = 60 * 60     # 受限后同站点暂停访问的时长（秒）
+COOLDOWN_FILE = Path(__file__).resolve().parent.parent / ".collector-cooldown.json"
+_last = {}
+
+
+def site_of(kind):
+    return "hd" if kind.startswith("hd") else "lowes"
+
+
+def cooldowns():
+    try:
+        data = json.loads(COOLDOWN_FILE.read_text(encoding="utf8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cooling(site):
+    """Seconds left before this site may be opened again."""
+    return max(0, int(cooldowns().get(site, 0) - time.time()))
+
+
+def block(site):
+    data = cooldowns()
+    data[site] = time.time() + COOLDOWN
+    temp = COOLDOWN_FILE.with_suffix(".tmp")
+    temp.write_text(json.dumps(data), encoding="utf8")
+    temp.replace(COOLDOWN_FILE)
+
+
+def pace(site):
+    if site in _last:
+        time.sleep(max(0, _last[site] + random.uniform(*GAP) - time.monotonic()))
 
 
 class Bridge(HTTPServer):
-    allow_reuse_address = False
+    # Windows 用独占绑定；macOS/Linux 需允许复用，否则每页要等约 30 秒端口释放
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -62,6 +99,21 @@ def request(kind, url):
     paths = {"hd":("/b/","/s/"),"lowes":("/pl/","/search"),"hd_detail":("/p/",),"lowes_detail":("/pd/",)}
     if parsed.scheme != "https" or parsed.netloc != host or not parsed.path.startswith(paths[kind]):
         raise ValueError("Chrome 目标站点或路径不符")
+    site = site_of(kind)
+    left = cooling(site)
+    if left:
+        raise AccessBlocked(f"访问受限冷却中，约 {left // 60 + 1} 分钟后可再试，本次未打开网页")
+    pace(site)
+    try:
+        return exchange(kind, url, parsed)
+    except AccessBlocked:
+        block(site)
+        raise
+    finally:
+        _last[site] = time.monotonic()
+
+
+def exchange(kind, url, parsed):
     limit = time.monotonic()+180
     while True:
         try:

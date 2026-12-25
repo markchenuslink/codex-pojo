@@ -12,3 +12,7 @@ webdriver-pilot.json
 .team/
 *.db-*
 /frontend/team-dist/
+.collector/
+.collector-cooldown.*
+market_categories/
+.DS_Store

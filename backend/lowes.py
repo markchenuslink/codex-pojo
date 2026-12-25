@@ -2,7 +2,7 @@
 import asyncio
 import logging
 from backend import store_cleanup
-from backend.chrome_reader import ChromeReader
+from backend.chrome_reader import ChromeReader, cooling
 from backend import lowes_watch as watch
 import base64
 import json
@@ -505,7 +505,7 @@ def pick(pid:str, selected:bool):
 @routes.get('/status')
 def status():
     with database() as db:
-        return dict(hd_provider="chrome",collection_limits=True,category=scope.category(),entry=source(db),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
+        return dict(hd_provider="chrome",cooldown=cooling('hd' if scope.hd() else 'lowes'),collection_limits=True,category=scope.category(),entry=source(db),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
                     watch=dict(db.execute('SELECT running,queued,message FROM watch_config').fetchone()),
                     watching=[r[0] for r in db.execute('SELECT pid FROM watchlist')],
                     today=len(today_ids(db,str(datetime.now().date()))),
@@ -551,6 +551,8 @@ def watch_member(pid:str, selected:bool):
     with database() as db:
         if selected: watch.add(db,pid)
         else: db.execute('DELETE FROM watchlist WHERE pid=?',(pid,))
+        # 手动移出的商品不再由热款榜单自动加回
+        db.execute('DELETE FROM dismissed WHERE pid=?' if selected else 'INSERT OR IGNORE INTO dismissed VALUES(?)',(pid,))
 
 
 @routes.post('/watch/fill')
@@ -574,6 +576,8 @@ def fill(limit:int=100):
 
 @routes.post('/watch/run')
 def run_watch():
+    left=cooling('hd' if scope.hd() else 'lowes')
+    if left: raise HTTPException(409,f'访问受限冷却中，约 {left//60+1} 分钟后再试')
     with database() as db:
         if not db.execute('UPDATE watch_config SET queued=1 WHERE running=0 AND queued=0').rowcount:
             raise HTTPException(409,'已在排队或监测中')
