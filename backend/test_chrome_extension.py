@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
+from backend import chrome_reader
 from backend.chrome_reader import request, ORIGIN, AccessBlocked
 
 
@@ -31,6 +33,13 @@ class PlatformDefaults(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('TEST_EXTENSION'), 'requires Chromium with extension support')
 class ExtensionTest(unittest.TestCase):
+    """Close the collecting browser first: it would take these jobs and open real pages."""
+
+    def setUp(self):
+        root=self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(chrome_reader,'COOLDOWN_FILE',Path(root)/'cooldown.json'))
+        self.enterContext(patch.object(chrome_reader,'GAP',(0,0)))
+
     def test_task_lifecycle(self):
         from playwright.sync_api import sync_playwright
         root=Path(__file__).resolve().parents[1]/'chrome_collector'
