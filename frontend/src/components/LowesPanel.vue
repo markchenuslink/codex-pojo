@@ -72,7 +72,7 @@ const ranges=ref<Ranges>({})
 const expanded=ref(false), state=ref(''), sortKey=ref(''), asc=ref(false)
 const rangeFields=computed<Record<string,string>>(()=>({
   price:'起售价 ($)',rating:'评分',reviews:'评论数',
-  ...(monitoring.value?{'metrics.days':'有效日','metrics.delta':'评论净增','metrics.gain':'评分变化','metrics.swing':'价格波动 (%)'}:{'delta.reviews':'评论变化'})
+  ...(monitoring.value?{'metrics.days':'有效日','metrics.delta':'评论净增','metrics.weekly':'每周评论','metrics.gain':'评分变化','metrics.swing':'价格波动 (%)'}:{'delta.reviews':'评论变化'})
 } as Record<string,string>))
 const sortFields=computed(()=>({...rangeFields.value,title:'商品名称',started:'采集时间'}))
 const rangeCount=computed(()=>Object.values(ranges.value).filter(r=>r.min!=null||r.max!=null).length)
@@ -331,13 +331,14 @@ onUnmounted(()=>window.clearInterval(timer))
       </el-table>
     </section>
     <section v-if="view==='重点监测'" class="box">
+      <el-alert v-if="status.cooldown" type="warning" :closable="false" show-icon style="margin-bottom:14px" :title="platform+' 访问受限，约 '+Math.ceil(status.cooldown/60)+' 分钟内不会打开该网站页面，已采数据不受影响。'"/>
       <template v-if="rules">
-        <WatchSchedule v-model="rules" :hd="hd" :busy="busy || !isAdmin" @save="act('/watch/rules',rules,'put')"/>
+        <WatchSchedule v-model="rules" :hd="hd" :hot="!custom" :busy="busy || !isAdmin" @save="act('/watch/rules',rules,'put')"/>
         <div class="tools">
           <b>监测列表 {{focus.items.length}} 件</b>
           <el-input-number v-model="batchSize" :min="1" :max="500" :precision="0"/>
           <el-button title="优先加入评分和评论达标的商品，数量不足时优先补入评论达标的商品，再按评分、评论数补足。自动入库条件保持不变。" :disabled="busy||!batchSize" @click="act('/watch/fill?limit='+batchSize)">批量加入</el-button>
-          <el-button type="primary" :disabled="busy||!!focus.running||!!focus.queued||!focus.items.length" @click="act('/watch/run')">立即补测</el-button>
+          <el-button type="primary" :disabled="busy||!!focus.running||!!focus.queued||(custom&&!focus.items.length)" @click="act('/watch/run')">{{custom?'立即补测':'找热款并更新'}}</el-button>
           <el-button v-if="focus.running||focus.queued" @click="act('/watch/stop')">停止本次</el-button>
           <WatchRecords :focus="focus" :hd="hd" :category="category"/>
         </div>
@@ -348,14 +349,14 @@ onUnmounted(()=>window.clearInterval(timer))
           <el-button link :disabled="busy||!chosen.length" @click="chosen=[]">清空选择</el-button>
           <el-button type="danger" plain :disabled="busy||!online||!chosen.length" @click="bulkRemove">{{removing?'正在移除 '+done+'/'+removing:'批量移除 ('+chosen.length+')'}}</el-button>
         </MarketControls>
-        <el-table ref="watchTable" @sort-change="sortWatch" :data="watchSlice" row-key="id" :empty-text="focus.items.length?'暂无符合条件的监测商品':'可从规则选品加入商品，也可使用上方按钮批量加入'">
+        <el-table ref="watchTable" @sort-change="sortWatch" :data="watchSlice" row-key="id" :empty-text="focus.items.length?'暂无符合条件的监测商品':custom?'可从规则选品加入商品，也可使用上方按钮批量加入':'点击“找热款并更新”自动挑选，也可从规则选品加入'">
           <el-table-column width="44" align="center">
             <template #header><el-checkbox aria-label="选择本页可移出商品" :disabled="busy||!pageIds.length" :model-value="!!pageIds.length&&countOnPage===pageIds.length" :indeterminate="countOnPage>0&&countOnPage<pageIds.length" @change="togglePage(!!$event)"/></template>
             <template #default="{row}"><el-checkbox :model-value="chosen.includes(row.id)" @change="chosen=$event?[...chosen,row.id]:chosen.filter(id=>id!==row.id)" :disabled="busy||!!row.admitted" :aria-label="'选择 '+row.id" /></template>
           </el-table-column>
           <el-table-column type="expand"><template #default="{row}">
             <p v-for="s in row.samples" :key="s.day">{{s.day}}　价格 $ {{s.price}}　评分 {{s.rating}}　评论 {{s.reviews}}</p>
-            <p v-if="!row.samples.length">暂无有效详情记录</p>
+            <p v-if="!row.samples.length">暂无有效记录</p>
           </template></el-table-column>
           <el-table-column label="商品" prop="title" sortable="custom" min-width="245"><template #default="{row}"><div class="product"><ProductThumbnail :src="row.image" :alt="row.title"/><div><a :href="row.url" target="_blank" rel="noopener">{{row.title}}</a><small>{{row.id}}</small></div></div></template></el-table-column>
           <el-table-column label="价格 ($)" prop="price" sortable="custom" width="108"><template #default="{row}">{{row.price??'—'}}</template></el-table-column>
@@ -363,6 +364,7 @@ onUnmounted(()=>window.clearInterval(timer))
           <el-table-column label="评论数" prop="reviews" sortable="custom" width="96"><template #default="{row}">{{row.reviews??'—'}}</template></el-table-column>
           <el-table-column label="有效日" prop="metrics.days" sortable="custom" width="96"><template #default="{row}">{{row.metrics.days+' / 5'}}</template></el-table-column>
           <el-table-column label="评论净增" prop="metrics.delta" sortable="custom" width="110"><template #default="{row}">{{row.metrics.delta??'—'}}</template></el-table-column>
+          <el-table-column label="每周评论" prop="metrics.weekly" sortable="custom" width="110"><template #default="{row}">{{row.metrics.weekly??'—'}}</template></el-table-column>
           <el-table-column label="评分变化" prop="metrics.gain" sortable="custom" width="110"><template #default="{row}">{{row.metrics.gain??'—'}}</template></el-table-column>
           <el-table-column label="价格波动" prop="metrics.swing" sortable="custom" width="110"><template #default="{row}">{{row.metrics.swing==null?'—':row.metrics.swing+'%'}}</template></el-table-column>
           <el-table-column label="采集时间" prop="started" sortable="custom" width="114"><template #default="{row}">{{row.started?.replace('T',' ').slice(0,16)??'—'}}</template></el-table-column>

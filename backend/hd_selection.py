@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select, Text
 from sqlalchemy.orm import Mapped, mapped_column
+from backend.chrome_reader import cooling
 from backend import competitors as c, focus, hd_daily, lowes_watch as watch, lowes_selection as selection
 
 router = APIRouter(prefix='/api/hd')
@@ -113,7 +114,7 @@ def status():
         if daily and daily.at:
             daily_status=hd_daily.progress(db,daily,datetime.now())
             schedule=schedule.model_copy(update=dict(at=daily.at,quantity=daily.target,only_new=True))
-        result=dict(hd_provider="chrome",collection_limits=True,daily_new=daily_status,count=len(ids),today=len(today),jobs=rows[:50],plan=schedule.model_dump(),
+        result=dict(hd_provider="chrome",cooldown=cooling('hd'),collection_limits=True,daily_new=daily_status,count=len(ids),today=len(today),jobs=rows[:50],plan=schedule.model_dump(),
                     watching=list(set(json.loads(plan.members))|set(db.scalars(select(Pick.pid)))),bookmarks=len(json.loads(cfg.favorites)),
                     picks=len(set(db.scalars(select(Pick.sku)))),
                     watch=dict(running=bool(running),queued=plan.queued,message=running.error if running else plan.message))
@@ -268,8 +269,9 @@ def fill(limit:int=100):
 def queue():
     with focus.guard,c.SessionLocal() as db:
         plan=focus.get_plan(db)
+        left=cooling('hd')
+        if left: raise HTTPException(409,f'Home Depot 访问受限冷却中，约 {left//60+1} 分钟后再试')
         if plan.queued or active_focus(db): raise HTTPException(409,'已在排队或监测中')
-        if not json.loads(plan.members): raise HTTPException(400,'请先加入监测商品')
         plan.queued=True
         plan.message='等待店铺空闲'
         db.commit()

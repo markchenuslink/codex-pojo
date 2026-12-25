@@ -1,4 +1,5 @@
 """Local peer ranking and daily Home Depot detail observations."""
+from backend import hot as leaders
 from backend.competition import competition
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -13,9 +14,19 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Text, select
 from sqlalchemy.orm import Mapped, mapped_column
 import backend.competitors as c
+from backend.chrome_reader import cooling
 
 CATEGORY = 'Bathroom Vanities'
 SOURCE = '重点监测详情'
+HOT = '热款榜单'
+# 官网 "4 & Up"（bwo5o）筛选；bwo5q 是仅 5 星，会漏掉评论多的热款，再按宽度切分；每页一次更新 24 款，避免逐个打开详情。
+_RATED = c.HOME + 'b/Bath-Bathroom-Vanities/Highly-Rated/'
+HOT_PAGES = {
+    _RATED + 'N-5yc1vZcfv3Zbwo5o': None,
+    _RATED + '24-Inch-Vanities/N-5yc1vZcfv3Zbwo5oZ1z0ke71': 24,
+    _RATED + '30-Inch-Vanities/N-5yc1vZcfv3Zbwo5oZ1z0ke6t': 30,
+    _RATED + '36-Inch-Vanities/N-5yc1vZcfv3Zbwo5oZ1z0ke6o': 36,
+}
 guard = threading.RLock()
 
 
@@ -32,6 +43,7 @@ class Rules(BaseModel):
     band: int = Field(25, ge=5, le=100)
     similarity: int = Field(65, ge=20, le=100)
     min_peers: int = Field(12, ge=3, le=500)
+    detail_limit: int = Field(leaders.DETAIL_LIMIT, ge=0, le=200)
     enabled: bool = False
     at: str = Field('09:00', pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
 
@@ -103,7 +115,7 @@ def catalog(db):
         if not link_ok(item): continue
         if pid not in latest or item['captured_at'] >= latest[pid]['captured_at']:
             latest[pid] = item
-        if item['source'] == SOURCE and valid(item):
+        if item['source'] in (SOURCE,HOT) and valid(item):
             old = history[pid].get(stamp.date())
             if not old or old['captured_at'] < item['captured_at']:
                 history[pid][stamp.date()] = item
@@ -245,6 +257,93 @@ def update(action:Literal['fill','add','remove','restore','queue','cancel'],pid:
     return {'ok':True}
 
 
+def hot_todo(db,today):
+    done = set()
+    for raw in db.scalars(select(c.Capture.checkpoint).where(c.Capture.checkpoint.contains('hot_done'))):
+        cp = json.loads(raw)
+        if cp.get('day')==today: done.update(x['url'] for x in cp['hot_done'])
+    return [url for url in HOT_PAGES if url not in done]
+
+
+def last_hot_count(db,today):
+    """Products on the most recent earlier day that read every page."""
+    for raw in db.scalars(select(c.Capture.checkpoint).where(c.Capture.checkpoint.contains('hot_done')).order_by(c.Capture.id.desc())):
+        cp = json.loads(raw)
+        if cp.get('day','')<today and len(cp['hot_done'])==len(HOT_PAGES): return cp.get('count',0)
+    return 0
+
+
+def collect_hot(db,row,cp,items,store,session,tab):
+    """Read the rated leader pages once. False means stopped; never retry a denial."""
+    while cp.get('hot'):
+        db.refresh(row,['status'])
+        if row.status=='暂停中':
+            row.status='已暂停'
+            row.error='重点监测已暂停'
+            db.commit()
+            return False
+        url = cp['hot'][0]
+        try:
+            result = c.read_listing(store,session,tab,url) or {}
+            bounds,records = result.get('range'),result.get('items') or []
+            if not bounds or not records: raise ValueError('未识别到商品')
+        except (ValueError,TimeoutError) as exc:
+            if c.access_blocked(str(exc)) or '访问受限' in str(exc):
+                row.status='已暂停'
+                row.error='热款榜单 · 访问受限，已停止，不自动重试 · '+str(exc)[:240]
+                db.commit()
+                return False
+            cp.setdefault('hot_failed',[]).append(dict(url=url,reason=str(exc)[:160]))
+        else:
+            now = datetime.now(timezone.utc).isoformat()
+            for item in records:
+                item.update(captured_at=now,source_category=HOT)
+                old = items.get(str(item['product_id']))
+                if old: item['position'] = min(old['position'],item['position'])
+                items[str(item['product_id'])] = item
+            c.save_page(db,row.id,'hot',url,*bounds,records)
+            cp.setdefault('hot_done',[]).append(dict(url=url,total=bounds[2],count=len(records)))
+        cp['hot'].pop(0)
+        row.data = json.dumps(list(items.values()),ensure_ascii=False)
+        row.checkpoint = json.dumps(cp)
+        row.error = f"热款榜单 · 已读 {len(cp.get('hot_done',[]))} 页 · 剩 {len(cp['hot'])} 页 · {len(items)} 件"
+        db.commit()
+    return True
+
+
+def admit_hot(db,cp,items):
+    """Add new leaders, then queue details only for members missing from today's pages."""
+    from backend.hd_selection import settings, Pick
+    with guard:
+        plan = get_plan(db)
+        db.refresh(plan)
+        rules = Rules.model_validate_json(plan.rules)
+        members = json.loads(plan.members)
+        latest,history = catalog(db)
+        skip = set(members)|set(json.loads(plan.excluded))|set(db.scalars(select(Pick.pid)))
+        known = [latest[p] for p in skip if p in latest]
+        found_all = [x for x in items.values() if x.get('source_category')==HOT]
+        found = [x for x in found_all if str(x['product_id']) not in skip]
+        new = leaders.candidates(found,known,rules.rating,rules.reviews,
+                                  lambda x:valid(x) and link_ok(x))[:max(0,rules.capacity-len(members))]
+        cfg = settings(db)
+        joined = json.loads(cfg.joined)
+        for item in new:
+            pid = str(item['product_id'])
+            members[pid] = '热款'
+            joined[pid] = str(date.today())
+        plan.members = json.dumps(members,ensure_ascii=False)
+        cfg.joined = json.dumps(joined)
+        absent = [p for p in members if p in latest and date.today() not in history.get(p,{})]
+        # 手动加入的优先补查，其余按最久未更新排序
+        absent.sort(key=lambda p:(members[p]!='手动',max(history.get(p) or [date.min])))
+        limit = rules.detail_limit
+        previous = last_hot_count(db,cp['day'])
+        cp.update(count=len(found_all),shrunk=leaders.shrunk(len(found_all),previous),added=len(new),
+                  skipped=max(0,len(absent)-limit),pending=absent[:limit],size=min(len(absent),limit))
+        db.commit()
+
+
 def tick():
     """Queue after regular work and share its cross-process browser lock."""
     with guard,c.SessionLocal() as db:
@@ -254,6 +353,7 @@ def tick():
         now = datetime.now()
         today = str(now.date())
         if not plan.queued and not (rules.enabled and plan.last_day!=today and now.strftime('%H:%M')>=rules.at): return
+        if cooling('hd'): return
         if not c.lock.acquire(blocking=False): return
         started = False
         try:
@@ -262,13 +362,14 @@ def tick():
             latest,history = catalog(db)
             ids = [pid for pid in json.loads(plan.members) if pid in latest and
                    not history.get(pid,{}).get(now.date(),{}).get('rating')]
+            hot = hot_todo(db,today)
             plan.queued = False
             plan.last_day = today
-            if not ids:
+            if not ids and not hot:
                 plan.message='今日无待采商品'
                 db.commit()
                 return
-            cp = dict(provider='chrome',category='bathroom-vanities',focus=True,day=today,pending=ids,url=c.HOME,failed=[],size=len(ids))
+            cp = dict(provider='chrome',category='bathroom-vanities',focus=True,hot=hot,plan_pending=True,day=today,pending=ids,url=c.HOME,failed=[],size=len(ids))
             row = c.Capture(store_id='27090304716803',session_id='',target_id='',giga_category=CATEGORY,
                             checkpoint=json.dumps(cp),created_at=datetime.now(timezone.utc).isoformat(),
                             status='运行中',url=c.HOME,error='重点监测 · 正在启动')
@@ -316,6 +417,12 @@ def focus_detail(db,row,cp,store,session,tab,item):
 
 
 def collect(db,row,cp,items,store,session,tab):
+    if cp.get('plan_pending'):
+        if not collect_hot(db,row,cp,items,store,session,tab): return
+        admit_hot(db,cp,items)
+        cp['plan_pending'] = False
+        row.checkpoint = json.dumps(cp)
+        db.commit()
     latest,history = catalog(db)
     while cp['pending']:
         db.refresh(row,['status'])
@@ -339,9 +446,12 @@ def collect(db,row,cp,items,store,session,tab):
         row.data=json.dumps(list(items.values()),ensure_ascii=False)
         row.error=f"重点监测 · 已检查 {cp['size']-len(cp['pending'])}/{cp['size']} · 有效 {len(items)} · 缺测 {len(cp['failed'])}"
         db.commit()
-        if cp['pending']: time.sleep(10)
     cp['url']=None
     row.checkpoint=json.dumps(cp)
-    row.status='不完整' if cp['failed'] else '完成'
+    row.status='不完整' if cp['failed'] or cp.get('hot_failed') else '完成'
+    if 'added' in cp:
+        row.error=(f"热款榜单 {len(cp.get('hot_done',[]))} 页 · 读取失败 {len(cp.get('hot_failed',[]))} 页 · 新入围 {cp['added']} 款"
+                   f" · 详情补查 {cp['size']} 款 · 缺测 {len(cp['failed'])+cp['skipped']} 款")
+        if cp.get('shrunk'): row.error+=' · 商品数比上次少三成以上，数据可能不完整'
     if cp['failed']: row.error+=' · 可重新排队补采'
     db.commit()

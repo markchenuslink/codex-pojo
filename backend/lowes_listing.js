@@ -136,6 +136,23 @@
     visible.set(id,item)
     rows.push(item)
   }
+  // 第三方卖家商品的上架时间与品牌只在页面初始数据里，用商品链接编号对应，并补齐缺失的售价
+  let described=0
+  const boot=[...(document.scripts||[])].find(s=>s.textContent.startsWith("window['__PRELOADED_STATE__']"))
+  if(boot && rows.length){
+    try{
+      const text=boot.textContent
+      const data=JSON.parse(text.slice(text.indexOf('{'),text.lastIndexOf('}')+1))
+      for(const {product:p,location:where} of data.itemList||[]){
+        const row=visible.get(p?.pdURL?.split('?')[0].split('/').filter(Boolean).pop())
+        if(!row)continue
+        described++
+        row.price??=number(where?.price?.sellingPrice)
+        row.brand||=p.brand||''
+        if(p.marketplace && p.programType?.startDate>0)row.listed_at=p.programType.startDate
+      }
+    }catch{}
+  }
   if(rows.length<24)cards.at(-1)?.scrollIntoView({block:'start'})
   const pages = [...document.querySelectorAll('a[href*="offset="]')].filter(a=>
     a.origin===location.origin && a.pathname===location.pathname && !a.hash)
@@ -143,5 +160,5 @@
   const next = pages.find((a,i)=>offsets[i]===offset+24)
   const total=number(document.body.innerText.match(/\b([\d,]+)\s+results\b/i)?.[1]?.replaceAll(',',''))
   return {rows,offset,term:new URL(location.href).searchParams.get('searchTerm'),next:next?.href||null,last:Math.max(0,...offsets),total,filled:rows.length-before,
-    root:location.origin+location.pathname,popular:true,clicked:!!state.clicked,cards:Math.max(rows.length,cards.length)}
+    root:location.origin+location.pathname,popular:true,described,clicked:!!state.clicked,cards:Math.max(rows.length,cards.length)}
 })()
