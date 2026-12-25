@@ -268,7 +268,7 @@ def tick():
                 plan.message='今日无待采商品'
                 db.commit()
                 return
-            cp = dict(provider=c.hd_topapi.provider(),category='bathroom-vanities',focus=True,day=today,pending=ids,url=c.HOME,failed=[],size=len(ids))
+            cp = dict(provider='chrome',category='bathroom-vanities',focus=True,day=today,pending=ids,url=c.HOME,failed=[],size=len(ids))
             row = c.Capture(store_id='27090304716803',session_id='',target_id='',giga_category=CATEGORY,
                             checkpoint=json.dumps(cp),created_at=datetime.now(timezone.utc).isoformat(),
                             status='运行中',url=c.HOME,error='重点监测 · 正在启动')
@@ -290,7 +290,7 @@ def focus_detail(db,row,cp,store,session,tab,item):
                 return detail
             reason='详情缺少有效价格、评分或评论'
         except (ValueError,TimeoutError,c.subprocess.TimeoutExpired) as exc:
-            if c.access_blocked(str(exc)):
+            if c.access_blocked(str(exc)) or '访问受限' in str(exc):
                 row.status='已暂停'
                 row.error='重点监测 · 访问受限，已保留断点 · '+str(exc)[:240]
                 db.commit()
@@ -303,6 +303,8 @@ def focus_detail(db,row,cp,store,session,tab,item):
             row.error='重点监测已暂停' if not attempt else '重点监测 · 重启后仍未恢复 · '+reason
             db.commit()
             return None
+        if isinstance(tab,c.ChromeReader):
+            continue
         c.confirm_store_connection(store,session)
         cp['restarts']=cp.get('restarts',0)+1
         cp['events']=(cp.get('events',[])+[dict(time=datetime.now().strftime('%H:%M:%S'),

@@ -32,13 +32,18 @@ class Pick(c.Base):
 from backend.collection_limits import Duration, ScheduleLimits
 
 class Run(Duration):
-    provider: str | None = Field(None,pattern="^(topapi|ziniao)$")
+    provider: str | None = Field(None,pattern="^(chrome|ziniao|playwright)$")
     quantity: int = Field(24,ge=1,le=100000)
     daily: bool = False
     only_new: bool = False
 
 
 class Plan(Run,ScheduleLimits):
+    provider: str = Field("chrome",pattern="^(chrome|ziniao|playwright)$")
+    @classmethod
+    def stored(cls, raw):
+        return cls.model_validate({**json.loads(raw or '{}'), 'provider':'chrome'})
+
     at: str = Field('',pattern=r'^(?:[01]\d|2[0-3]):[0-5]\d$|^$')
 
 
@@ -103,12 +108,12 @@ def status():
             if stamp.date()==date.today() and item['source']!=focus.SOURCE: today.add(pid)
         rows=[job_info(r) for r in jobs(db) if not json.loads(r.checkpoint or '{}').get('focus')]
         daily=db.get(hd_daily.Daily,1)
-        schedule=Plan.model_validate_json(cfg.schedule)
+        schedule=Plan.stored(cfg.schedule)
         daily_status=None
         if daily and daily.at:
             daily_status=hd_daily.progress(db,daily,datetime.now())
             schedule=schedule.model_copy(update=dict(at=daily.at,quantity=daily.target,only_new=True))
-        result=dict(**c.hd_topapi.info(),collection_limits=True,daily_new=daily_status,count=len(ids),today=len(today),jobs=rows[:50],plan=schedule.model_dump(),
+        result=dict(hd_provider="chrome",collection_limits=True,daily_new=daily_status,count=len(ids),today=len(today),jobs=rows[:50],plan=schedule.model_dump(),
                     watching=list(set(json.loads(plan.members))|set(db.scalars(select(Pick.pid)))),bookmarks=len(json.loads(cfg.favorites)),
                     picks=len(set(db.scalars(select(Pick.sku)))),
                     watch=dict(running=bool(running),queued=plan.queued,message=running.error if running else plan.message))
@@ -295,6 +300,7 @@ router.post('/jobs/{capture_id}/resume')(c.resume_capture)
 
 @router.put('/plan')
 def schedule(req:Plan):
+    req=req.model_copy(update={'provider':'chrome'})
     if req.daily and req.only_new: raise HTTPException(400,'只采新品不能与今日累计同时启用')
     with c.SessionLocal() as db:
         daily=db.get(hd_daily.Daily,1)
@@ -331,7 +337,7 @@ def tick():
         if not cfg: return
         now=datetime.now()
         day=str(now.date())
-        req=Plan.model_validate_json(cfg.schedule)
+        req=Plan.stored(cfg.schedule)
         if req.at and req.at<=now.strftime('%H:%M') and cfg.last!=day:
             changed=db.query(Settings).filter(Settings.id==1,Settings.last!=day).update({'last':day})
             db.commit()

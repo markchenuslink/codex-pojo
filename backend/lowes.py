@@ -1,7 +1,8 @@
 """Lowe's buyer listings. No imports of the Home Depot app, DB or scheduler."""
 import asyncio
 import logging
-from backend import store_cleanup, hd_topapi
+from backend import store_cleanup
+from backend.chrome_reader import ChromeReader
 from backend import lowes_watch as watch
 import base64
 import json
@@ -80,8 +81,10 @@ def init():
         CREATE TABLE IF NOT EXISTS plan(id INTEGER PRIMARY KEY, at TEXT, pages INTEGER, last TEXT);
         INSERT OR IGNORE INTO plan(id,at,pages,last) VALUES(1,'',1,'');
         """)
-        if scope.hd() and 'quality' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
+        if 'quality' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
             db.execute('ALTER TABLE jobs ADD COLUMN quality TEXT')
+        if 'provider' not in {r['name'] for r in db.execute('PRAGMA table_info(plan)')}:
+            db.execute('ALTER TABLE plan ADD COLUMN provider TEXT')
         for table in ('jobs','plan'):
             columns = {r['name'] for r in db.execute(f'PRAGMA table_info({table})')}
             for field,default in [('max_minutes',0),('max_runs',0),('interval_minutes',2),('runs',1),('deadline',0)]:
@@ -93,6 +96,7 @@ def init():
                 db.execute(f'ALTER TABLE {table} ADD COLUMN daily INTEGER DEFAULT 0')
             if 'only_new' not in columns:
                 db.execute(f'ALTER TABLE {table} ADD COLUMN only_new INTEGER DEFAULT 0')
+        db.execute("UPDATE plan SET provider='chrome' WHERE provider IS NOT 'chrome'")
         db.execute('UPDATE plan SET quantity=pages*24 WHERE quantity IS NULL')
         if 'baseline' not in {r['name'] for r in db.execute('PRAGMA table_info(jobs)')}:
             db.execute('ALTER TABLE jobs ADD COLUMN baseline INTEGER DEFAULT 0')
@@ -192,6 +196,7 @@ def listing(job,args,target,url,page,seen,remaining):
 
 def collect(job, quantity, daily=False, attempt=0):
     session = None
+    native = False
     try:
         with database() as db:
             task = db.execute('SELECT * FROM jobs WHERE id=?',(job,)).fetchone()
@@ -207,21 +212,26 @@ def collect(job, quantity, daily=False, attempt=0):
         if remaining<=0:
             state(job,'完成','今日已达目标，无需重复采集')
             return
-        if scope.hd() and json.loads(task["quality"] or "{}").get("provider")=="topapi":
-            return hd_topapi.scoped(task,root_url,seen,remaining)
-        store,name=store_info()
-        session = nested(cli('session','start','--agent','codex','--model','gpt-6',
-                             '--summary',name+' '+scope.category()+' 买家页采集'),'cli_session_id')
-        store_cleanup.barrier()
-        cli('store','open','--id',store,'--expected-name',name,'--session',session,
-            '--request-timeout','90s',json_result=False)
-        store_cleanup.remember(store)
-        args = ('--store-id',store,'--session',session)
-        target = None
+        provider=json.loads(task["quality"] or "{}").get("provider")
+        native=provider in ("chrome","playwright","topapi")
+        if native:
+            from backend.public_browser import Reader
+            target=Reader() if provider=="playwright" else ChromeReader()
+            store=args=None
+        else:
+            store,name=store_info()
+            session = nested(cli('session','start','--agent','codex','--model','gpt-6',
+                                 '--summary',name+' '+scope.category()+' 买家页采集'),'cli_session_id')
+            store_cleanup.barrier()
+            cli('store','open','--id',store,'--expected-name',name,'--session',session,
+                '--request-timeout','90s',json_result=False)
+            store_cleanup.remember(store)
+            args = ('--store-id',store,'--session',session)
+            target = None
         only_new=bool(task['only_new'])
         roots=ROOTS if only_new or task['next_round'] else ROOTS[:1]
         if scope.current.get(): roots=[(scope.category(),root_url)]
-        if scope.hd():
+        if scope.hd() and not native:
             from backend import competitors
             from types import SimpleNamespace
             target=competitors.CaptureTab(SimpleNamespace())
@@ -242,7 +252,14 @@ def collect(job, quantity, daily=False, attempt=0):
             if scope.hd():
                 result=scope.hd_listing(job,root,page,seen,remaining,store,session,target)
             else:
-                result,target=listing(job,args,target,url,page,seen,remaining)
+                if native:
+                    script=SCRIPT.decode().replace('/*requested*/0',str((page-1)*24))
+                    result=target.lowes(url,script,lambda: paused(job))
+                    if result and (result.get('offset')!=(page-1)*24 or result.get('root')!=url.split('?')[0]
+                            or result.get('term')!=parse_qs(urlsplit(url).query).get('searchTerm',[None])[0]):
+                        raise ValueError('商品页类目、搜索词或分页位置不符')
+                else:
+                    result,target=listing(job,args,target,url,page,seen,remaining)
             if result is None: return
             rows = result['rows']
             if not rows: raise ValueError('未读到商品，请检查买家页是否加载完成')
@@ -305,7 +322,7 @@ def collect(job, quantity, daily=False, attempt=0):
             if not paused(job):
                 return collect(job,quantity,daily,1)
             return
-        if scope.hd() and access_blocked(str(exc)):
+        if (scope.hd() or native) and (access_blocked(str(exc)) or '访问受限' in str(exc)):
             state(job,'已暂停','访问受限，保留当前页断点 · '+str(exc)[:240])
             return
         state(job,'中断',str(exc)[:280] if isinstance(exc,ValueError) else '紫鸟请求失败，请检查客户端和买家页面')
@@ -333,7 +350,7 @@ def schedule_next(job,task,message,reset=False):
 
 
 class Run(Duration):
-    provider: str | None = Field(None,pattern="^(topapi|ziniao)$")
+    provider: str | None = Field(None,pattern="^(chrome|ziniao|playwright)$")
     quantity: int = Field(ge=1,le=100000)
     daily: bool = False
     only_new: bool = False
@@ -358,9 +375,8 @@ def start(quantity, daily=False, day=None, only_new=False, max_minutes=0, provid
                 db.execute('UPDATE plan SET last=? WHERE id=1',(day,))
             job = db.execute("INSERT INTO jobs(started,quantity,daily,only_new,state) VALUES(?,?,?,?,'采集中')",
                              (datetime.now().isoformat(timespec='seconds'),quantity,daily,only_new)).lastrowid
-            if scope.hd():
-                selected=provider or hd_topapi.provider()
-                db.execute("UPDATE jobs SET quality=? WHERE id=?",(json.dumps(dict(provider=selected)),job))
+            selected=provider or "chrome"
+            db.execute("UPDATE jobs SET quality=? WHERE id=?",(json.dumps(dict(provider=selected)),job))
             if day:
                 config=db.execute('SELECT * FROM plan WHERE id=1').fetchone()
                 max_minutes=config['max_minutes']
@@ -389,7 +405,7 @@ def tick():
         return
     if watch.tick(database,mutex()): return
     if plan['at'] and now.strftime('%H:%M')>=plan['at'] and plan['last']!=str(now.date()):
-        try: start(plan['quantity'],bool(plan['daily']),str(now.date()),bool(plan['only_new']))
+        try: start(plan['quantity'],bool(plan['daily']),str(now.date()),bool(plan['only_new']),provider=plan['provider'])
         except HTTPException as e:
             if e.status_code!=409: raise
 
@@ -420,8 +436,6 @@ routes=APIRouter()
 
 @routes.post('/jobs')
 def launch(req:Run):
-    if scope.hd() and (req.provider or hd_topapi.provider())=="topapi" and not hd_topapi.token():
-        raise HTTPException(400,"TopAPI 未配置 APIFY_TOKEN，请配置或切换紫鸟")
     return start(req.quantity,req.daily,only_new=req.only_new,max_minutes=req.max_minutes,provider=req.provider)
 
 
@@ -473,8 +487,8 @@ def plan(req:Plan):
         if not req.at:
             db.execute("UPDATE jobs SET state='已暂停',message='计划已停用' WHERE plan_day<>'' AND state IN ('待续采','等待补采')")
             db.execute("UPDATE jobs SET plan_day='' WHERE plan_day<>'' AND state='已暂停'")
-        db.execute('UPDATE plan SET at=?,quantity=?,daily=?,only_new=?,max_minutes=?,max_runs=?,interval_minutes=? WHERE id=1',
-                   (req.at,req.quantity,req.daily,req.only_new,req.max_minutes,req.max_runs,req.interval_minutes))
+        db.execute('UPDATE plan SET provider=?,at=?,quantity=?,daily=?,only_new=?,max_minutes=?,max_runs=?,interval_minutes=? WHERE id=1',
+                   ('chrome',req.at,req.quantity,req.daily,req.only_new,req.max_minutes,req.max_runs,req.interval_minutes))
         if req.at:
             db.execute("UPDATE jobs SET max_minutes=?,max_runs=?,interval_minutes=? WHERE plan_day=? AND state IN ('采集中','等待补采','待续采')",
                        (req.max_minutes,req.max_runs,req.interval_minutes,str(datetime.now().date())))
@@ -491,7 +505,7 @@ def pick(pid:str, selected:bool):
 @routes.get('/status')
 def status():
     with database() as db:
-        return dict(**(hd_topapi.info() if scope.hd() else {}),collection_limits=True,category=scope.category(),entry=source(db),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
+        return dict(hd_provider="chrome",collection_limits=True,category=scope.category(),entry=source(db),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
                     watch=dict(db.execute('SELECT running,queued,message FROM watch_config').fetchone()),
                     watching=[r[0] for r in db.execute('SELECT pid FROM watchlist')],
                     today=len(today_ids(db,str(datetime.now().date()))),

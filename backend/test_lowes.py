@@ -24,7 +24,7 @@ class LowesTest(unittest.TestCase):
             l.tick()
         job=l.status()['jobs'][0]['id']
         rows=[dict(id='1',rating=1,reviews=1),dict(id='2',rating=4,reviews=0),dict(id='3',reviews=8)]
-        with patch.object(l,'ROOTS',l.ROOTS[:1]),patch.object(l,'listing',return_value=(dict(rows=rows),None)),patch.object(l,'cli',return_value=dict(cli_session_id='s')),patch.object(l.store_cleanup,'remember'):
+        with patch.object(l,'ROOTS',l.ROOTS[:1]),patch.object(l.ChromeReader,'lowes',return_value=dict(rows=rows,offset=0,root=l.CATEGORY)),patch.object(l,'cli',return_value=dict(cli_session_id='s')),patch.object(l.store_cleanup,'remember'):
             l.collect(job,3)
         row=l.status()['jobs'][0]
         self.assertEqual((row['count'],row['state'],row['max_minutes'],row['interval_minutes']),(1,'今日次数已满',5,15))
@@ -112,7 +112,7 @@ class LowesTest(unittest.TestCase):
         with patch.object(l,'cli',side_effect=[dict(cli_session_id='test'),None,
               dict(targetId='buyer'),dict(result=dict(popular=True,offset=0,rows=[dict(id=str(n),rating=4,reviews=1) for n in (1,2,2,3)])),None]) as call, patch.object(l.time,'sleep'), patch.object(l.threading,'Thread') as thread:
             for _ in range(2):
-                l.start(2,True)
+                l.start(2,True,provider='ziniao')
                 l.collect(*thread.call_args.kwargs['args'])
             self.assertEqual(call.call_count,5)
             self.assertEqual(l.status()['today'],2)

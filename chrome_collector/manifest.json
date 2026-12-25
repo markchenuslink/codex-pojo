@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "前台分层采集 HD / Lowe’s",
+  "version": "1.0.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAyBEtE65bPdu7esjRD9pGE0biv1p7qgqDgDBm/N/zD6ITXXPXIw1yETi8seo0bbpxdoFNqR6irupJrzc9UT0o08x8UgbMVyyfKlCmMVxx4jBs9ZoOgHrOwO9/QQ1ythCBIMrUqtbM8odagkrZvXBImA/7KQIOIfNgmo8Go7F2AbKuPMAEK0BQmS2pyyOvkWONOw1Oj8tbcyLojOS8T9IhVuyl7aOXZu5oVyV2esoVpBH3W7k3oW2RhnUsXqecfmndM6LkEj6Leeu9U2j5ONP6eJWopTGtDtgUdk/pK83Q94NbxP4QaUguOzVJ0/oUQ2m5d/TQfVe+YBLdjhPh5zutxwIDAQAB",
+  "permissions": [
+    "alarms",
+    "scripting",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://www.homedepot.com/*",
+    "https://www.lowes.com/*"
+  ],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "检查本机采集任务"
+  }
+}

@@ -2,7 +2,8 @@
 import base64
 import json
 import logging
-from backend import store_cleanup, hd_topapi
+from backend import store_cleanup
+from backend.chrome_reader import ChromeReader
 import os
 import re
 import shutil
@@ -518,6 +519,8 @@ def listing_url(url):
 
 
 def read_listing(store, session, target, url):
+    from backend.public_browser import Reader
+    if isinstance(target, Reader): return target.hd(url)
     url=listing_url(url)
     target = target.visit(store,session,url)
     wait_listing(store, session, target, url)
@@ -559,7 +562,7 @@ def read_listing(store, session, target, url):
 from backend.collection_limits import Duration, reviewed
 
 class CategoryRequest(Duration):
-    provider: Literal["topapi","ziniao"] | None = None
+    provider: Literal["chrome","ziniao","playwright"] | None = None
     mode: Literal['daily','new','run'] = 'daily'
     daily_target: int = Field(default=0, ge=0, le=100000)
     category: str
@@ -664,10 +667,13 @@ def read_detail(store, session, target, item, *, refreshed=False):
     if (parsed.scheme != 'https' or parsed.netloc not in ('www.homedepot.com','homedepot.com')
         or not parsed.path.startswith('/p/') or not pid.isdigit() or parsed.path.rstrip('/').split('/')[-1] != pid):
         return None
-    target = target.target if refreshed else target.visit(store,session,url)
-    args = ('--store-id', store, '--session', session, '--target-id', target)
-    time.sleep(1)
-    result = nested(cli('page','exec',*args,'--base64',base64.b64encode(DETAIL.encode()).decode()),'result')
+    if isinstance(target, ChromeReader):
+        result = target.detail(item, True)
+    else:
+        target = target.target if refreshed else target.visit(store,session,url)
+        args = ('--store-id', store, '--session', session, '--target-id', target)
+        time.sleep(1)
+        result = nested(cli('page','exec',*args,'--base64',base64.b64encode(DETAIL.encode()).decode()),'result')
     if not isinstance(result, dict) or result.get('blocked'): raise ValueError('详情页异常，请检查紫鸟页面后续采')
     if result.get('id') != pid or not any(result.get(k) is not None for k in METRICS): return None
     return {**{k:item.get(k) for k in ('product_id','url','brand','title','image_url','model')},
@@ -752,6 +758,8 @@ def run_monitor(db, row, cp, items, store, session, target):
                 cp.update(index=cp['index']+1, next=None, offset=0, seen=[])
             commit(f"发现商品 · 已扫 {cp['index']}/{len(queue)} 分区 · {cp['pages']} 页 · 去重 {len(items)} 件")
         else:
+            if isinstance(target, ChromeReader) and not cp.get('details_only'):
+                break
             if 'pending' not in cp:
                 today = datetime.now().date()
                 cp['pending'] = [pid for pid,days in sorted(pool.items(),key=lambda pair:max(pair[1]))
@@ -1204,6 +1212,8 @@ def run_quota(db,row,cp,items,store,session,tab,seen):
             cp['order']='评分优先' if by_rating else '评论数优先'
         if not search_page(url): raise ValueError('链接超出浴室柜搜索范围')
         try:
+            if cp.get('provider') in ('playwright','chrome'):
+                reconnect, home_required = None, False
             if reconnect is not None:
                 restart, reconnect = reconnect, None
                 if restart:
@@ -1233,7 +1243,7 @@ def run_quota(db,row,cp,items,store,session,tab,seen):
             event('读取或重连失败',exc)
             cp['last_issue'] = reason
             cp['transient_failure'] = temporary_failure(exc)
-            if access_blocked(reason):
+            if access_blocked(reason) or '访问受限' in reason:
                 stop_quota(db,row,cp,f"第 {cp['page']+1} 页 · 访问受限，已保留断点 · {reason}",'已暂停')
                 return
             if (cp.get('rotation') and cp['deferred'] and
@@ -1389,19 +1399,25 @@ def run_category(capture_id, category):
                 seen = quota_state(db,row,checkpoint)
                 if seen is None: return
                 checkpoint['retries'] = 0
-            if checkpoint.get("provider") == "topapi":
-                return hd_topapi.collect(db,row,checkpoint,items,seen if checkpoint.get("daily_target") else set(items))
-            ensure_client()
-            session = nested(cli('session', 'start', '--agent', 'codex', '--model', 'gpt-6',
-                                 '--summary', 'Home Depot 浴室柜类目采集'), 'cli_session_id')
-            row.session_id = session; db.commit()
-            store = row.store_id
-            store_cleanup.barrier()
-            cli('store', 'open', '--id', store, '--expected-name', 'Homedepot-D28(+D59)-IDM',
-                '--session', session, '--request-timeout', '90s', timeout=100)
-            if checkpoint.get('focus') or checkpoint.get('monitor') or checkpoint.get('daily_target'):
-                store_cleanup.remember(store)
-            target = CaptureTab(row)
+            if checkpoint.get("provider") == "playwright":
+                from backend.public_browser import Reader
+                return run_quota(db,row,checkpoint,items,None,None,Reader(),seen)
+            if checkpoint.get("provider") in ("chrome","topapi"):
+                checkpoint["provider"]="chrome"
+                store=None
+                target=ChromeReader()
+            else:
+                ensure_client()
+                session = nested(cli('session', 'start', '--agent', 'codex', '--model', 'gpt-6',
+                                     '--summary', 'Home Depot 浴室柜类目采集'), 'cli_session_id')
+                row.session_id = session; db.commit()
+                store = row.store_id
+                store_cleanup.barrier()
+                cli('store', 'open', '--id', store, '--expected-name', 'Homedepot-D28(+D59)-IDM',
+                    '--session', session, '--request-timeout', '90s', timeout=100)
+                if checkpoint.get('focus') or checkpoint.get('monitor') or checkpoint.get('daily_target'):
+                    store_cleanup.remember(store)
+                target = CaptureTab(row)
             if checkpoint.get('focus'):
                 focus.collect(db,row,checkpoint,items,store,session,target)
                 return
@@ -1540,11 +1556,9 @@ def run_category(capture_id, category):
 
 @router.post('/category-runs')
 def create_category_run(req: CategoryRequest):
-    provider = req.provider or hd_topapi.provider()
-    if provider not in ("topapi","ziniao"):
-        raise HTTPException(400,"HD_CAPTURE_PROVIDER 只能是 topapi 或 ziniao")
-    if provider=="topapi" and not hd_topapi.token():
-        raise HTTPException(400,"TopAPI 未配置 APIFY_TOKEN，请设置后重启后端，或选择紫鸟")
+    provider = req.provider or "chrome"
+    if provider=="playwright" and (req.category!="bathroom-vanities" or not req.daily_target or req.details_only):
+        raise HTTPException(400,"Playwright 仅用于前台列表任务")
     if req.daily_target and (req.category != 'bathroom-vanities' or req.details_only): raise HTTPException(400,'每日目标仅适用于浴室柜批量搜索')
     if req.category not in CATEGORIES: raise HTTPException(400, '请选择有效的浴室柜子类目')
     validate_category_mapping(req.category, req.giga_category)

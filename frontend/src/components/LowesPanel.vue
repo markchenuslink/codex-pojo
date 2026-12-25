@@ -43,7 +43,6 @@ const measured = computed(()=>tracked.value.filter((item:any)=>item.samples[0]?.
 const collecting=computed(()=>props.view==='采集任务')
 const recentJobs=computed(()=>status.value.jobs.slice(0,5))
 const job = ref(0), quantity = ref(24), at = ref('09:00')
-const hdProvider=ref('topapi')
 const hdOnlyNew=ref(true)
 const manualOpen=ref(false), manualQuantity=ref(24)
 const maxMinutes=ref(0), maxRuns=ref(0), intervalMinutes=ref(2), manualMinutes=ref(0)
@@ -61,7 +60,6 @@ function openRecord(id:number){
   refresh(true)
 }
 function openManual(){
-  hdProvider.value=status.value.hd_provider || "topapi"
   manualQuantity.value=quantity.value || 24
   manualMinutes.value=maxMinutes.value || 0
   manualOpen.value=true
@@ -281,8 +279,9 @@ onUnmounted(()=>window.clearInterval(timer))
         <template #footer><el-button @click="editEntry=false">取消</el-button><el-button type="primary" :loading="busy" @click="act('/entry',{url:entry},'put')">保存入口</el-button></template>
       </el-dialog>
       <el-alert v-if="online && !status.collection_limits" type="warning" :closable="false" title="当前采集服务版本较旧，请重启后台以启用时长、次数和评价筛选。"/>
-      <p v-if="hd && !status.hd_provider">当前后端尚未加载 TopAPI，请重启后端。</p>
-      <p v-else-if="hd">计划与重点监测使用 {{status.hd_provider==='ziniao'?'紫鸟':'TopAPI'}}。TopAPI 每次运行上限 USD {{status.topapi_budget}}，按返回商品计费，筛选和去重后可能少于目标。{{status.topapi_ready?'':'后端尚未配置 APIFY_TOKEN。'}}</p>
+      <div class="tools"><el-tag>普通 Chrome</el-tag>列表采集只读取商品卡片。重点监测只打开名单内当日缺测的商品详情。
+        <small>请在后端电脑保持 Chrome 和前台分层采集扩展运行。遇到访问限制会停止。</small>
+      </div>
       <div class="tools plan">
         <label>每日采集数量</label>
         <el-input-number aria-label="每日采集数量" v-model="quantity" :min="1" :max="100000" :precision="0" style="width:150px"/> 件
@@ -299,22 +298,20 @@ onUnmounted(()=>window.clearInterval(timer))
       <small class="limits">时长和次数填 0 表示不限。自动重试计入次数，手动采集单独计算。仅采集有评分且至少有 1 条评论的商品。</small>
       <div class="tools plan">
         <el-button type="primary" v-if="isAdmin" :disabled="!online || busy || !at || !quantity || !limitsValid || !status.collection_limits"
-          @click="act('/plan',{at,quantity,daily:false,only_new:true,max_minutes:maxMinutes,max_runs:maxRuns,interval_minutes:intervalMinutes},'put')">{{status.plan.at?'更新计划':'启用计划'}}</el-button>
+          @click="act('/plan',{provider:'chrome',at,quantity,daily:false,only_new:true,max_minutes:maxMinutes,max_runs:maxRuns,interval_minutes:intervalMinutes},'put')">{{status.plan.at?'更新计划':'启用计划'}}</el-button>
         <el-button v-if="isAdmin && status.plan.at" :disabled="busy || !online" @click="act('/plan',{...status.plan,at:'',quantity:status.plan.quantity,daily:!!status.plan.daily,only_new:!!status.plan.only_new},'put')">停用计划</el-button>
         <el-button type="primary" plain :disabled="busy || !online || !status.collection_limits || !!running || status.watch?.running || quota?.state==='冷却中'" v-if="!viewer" @click="openManual">手动采集</el-button>
       </div>
       <el-dialog v-model="manualOpen" title="手动采集" width="min(420px,94vw)" :close-on-click-modal="false">
-        <div v-if="hd" class="tools">本次使用 <el-radio-group v-model="hdProvider"><el-radio value="topapi">TopAPI</el-radio><el-radio value="ziniao">紫鸟（备用）</el-radio></el-radio-group></div>
         <el-checkbox v-if="hd" v-model="hdOnlyNew">仅入库历史未见商品</el-checkbox>
-        <p v-if="hd && hdProvider==='topapi'">{{status.topapi_ready?'按返回商品计费，单次上限 USD '+status.topapi_budget:'请在后端配置 APIFY_TOKEN 或切换紫鸟。'}}</p>
+        <p >使用普通 Chrome 逐页读取并关闭。请先小批试采，访问受限时检查任务记录。</p>
         <div class="tools">本次采集数量 <el-input-number aria-label="本次采集数量" v-model="manualQuantity" :min="1" :max="100000" :precision="0"/> 件</div>
         <div class="tools">每次最长 <el-input-number aria-label="手动采集最长分钟" v-model="manualMinutes" :min="0" :max="1440" :precision="0"/> 分钟</div>
         <small>0 表示不限时。仅采集有评分和评论的商品，不修改每日计划。</small>
-        <p v-if="(!hd || hdProvider==='ziniao') && quota?.state==='访问受限'">请先在紫鸟确认 Home Depot 已恢复访问，再开始采集。</p>
         <template #footer>
           <el-button @click="manualOpen=false">取消</el-button>
-          <el-button type="primary" :loading="busy" :disabled="(hd && hdProvider==='topapi' && !status.topapi_ready) || !online || manualMinutes==null || !manualQuantity || !!running || status.watch?.running || quota?.state==='冷却中'"
-            @click="act('/jobs',{...(hd?{provider:hdProvider}:{}),quantity:manualQuantity,max_minutes:manualMinutes,daily:false,only_new:hd?hdOnlyNew:true})">{{quota?.state==='访问受限'?'已确认恢复，开始采集':'开始采集'}}</el-button>
+          <el-button type="primary" :loading="busy" :disabled="!online || manualMinutes==null || !manualQuantity || !!running || status.watch?.running || quota?.state==='冷却中'"
+            @click="act('/jobs',{provider:'chrome',quantity:manualQuantity,max_minutes:manualMinutes,daily:false,only_new:hd?hdOnlyNew:true})">{{quota?.state==='访问受限'?'已确认恢复，开始采集':'开始采集'}}</el-button>
         </template>
       </el-dialog>
     </section>

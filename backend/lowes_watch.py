@@ -3,16 +3,15 @@ import base64
 import json
 import math
 import sqlite3
-from backend import store_cleanup, market_scope as scope, hd_topapi
+from backend import market_scope as scope
+from backend.chrome_reader import ChromeReader
 from backend import lowes_selection as selection
 import threading
-import time
 from datetime import date, datetime, timedelta
-from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from backend.ziniao_client import cli, nested, access_blocked
+
 
 DETAIL = base64.b64encode(b"""(() => {
   if(location.origin!=='https://www.lowes.com'||!location.pathname.startsWith('/pd/')||
@@ -167,9 +166,7 @@ def tick(database,guard):
 
 
 def run(database,guard):
-    from backend.lowes import store_info
-    STORE,NAME=store_info()
-    session=target=None
+    reader=ChromeReader()
     day=date.today()
     done=miss=0
     message='监测结束'
@@ -180,21 +177,6 @@ def run(database,guard):
         if not todo:
             message='今日无待测商品'
             return
-        if scope.hd():
-            if hd_topapi.provider()=="topapi":
-                message=hd_topapi.watch(database,todo,day,record)
-                return
-        session=nested(cli('session','start','--agent','codex','--model','gpt-6',
-                           '--summary',NAME+' '+scope.category()+' 五日重点监测'),'cli_session_id')
-        store_cleanup.barrier()
-        cli('store','open','--id',STORE,'--expected-name',NAME,'--session',session,
-            '--request-timeout','90s',json_result=False)
-        store_cleanup.remember(STORE)
-        args=('--store-id',STORE,'--session',session)
-        if scope.hd():
-            from backend import competitors
-            from types import SimpleNamespace
-            target=competitors.CaptureTab(SimpleNamespace())
         for item in todo:
             with database() as db:
                 if day!=date.today() or db.execute('SELECT running FROM watch_config').fetchone()[0]!=1:
@@ -202,46 +184,16 @@ def run(database,guard):
                     break
                 db.execute('UPDATE watch_config SET message=?',(f'检查 {done+miss+1}/{len(todo)} · {item["id"]}',))
             pid=item['id']
-            if scope.hd():
-                result=scope.hd_detail(STORE,session,target,item)
-                if date.today()!=day: raise ValueError('已跨日，停止监测')
-                with database() as db:
-                    if record(db,pid,result,day): done+=1
-                    else: miss+=1
-                continue
-            url=urlsplit(item['url'])
-            if (url.scheme!='https' or url.netloc!='www.lowes.com' or not pid.isdigit()
-                or not url.path.startswith('/pd/') or url.path.rstrip('/').split('/')[-1]!=pid):
-                miss+=1
-                continue
-            for attempt in range(2):
-                try:
-                    dest=('--target-id',target) if target else ('--new-page',)
-                    visit=cli('page','visit',*args,*dest,'--url',item['url'],'--wait-until','domcontentloaded',
-                              '--timeout','45000',json_result=not target)
-                    if not target: target=nested(visit,'targetId')
-                    time.sleep(3)
-                    result=nested(cli('page','exec',*args,'--target-id',target,'--base64',DETAIL),'result')
-                    if result.get('blocked'): raise ValueError('访问受限或验证页，已停止')
-                    if date.today()!=day: raise ValueError('已跨日，停止监测')
-                    with database() as db:
-                        if record(db,pid,result,day):
-                            done+=1
-                            break
-                except (TimeoutError,ValueError) as e:
-                    if access_blocked(str(e)) or '访问受限' in str(e) or '跨日' in str(e): raise
-                    if attempt:
-                        miss+=1
-                        if miss>=5 and not done: raise
-                        break
-                time.sleep(3)
-            else: miss+=1
+            result=reader.detail(item,scope.hd())
+            if date.today()!=day: raise ValueError('已跨日，停止监测')
+            with database() as db:
+                if record(db,pid,result,day): done+=1
+                else: miss+=1
     except Exception as e:
         message=str(e)[:180] if isinstance(e,ValueError) else '监测中断，可补测'
     finally:
         try:
             with database() as db:
                 db.execute('UPDATE watch_config SET running=0,message=?',(f'{message} · 有效 {done} · 缺测 {miss}',))
-            if session: cli('session','end',session,timeout=30,json_result=False)
         finally:
             guard.release()

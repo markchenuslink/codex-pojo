@@ -55,7 +55,7 @@ def retry_schedule(row):
     """Bound automatic retries to ordinary list failures with a dated checkpoint."""
     if not row or '手动暂停' in row.error: return None
     cp=json.loads(row.checkpoint or '{}')
-    if cp.get('provider')=='topapi': return None
+    if cp.get('provider') in ('chrome','topapi') and ('访问受限' in row.error or c.access_blocked(row.error)): return None
     if not cp.get('url') or cp.get('mode')!='new': return None
     if (row.status in ('失败','不完整') and cp.get('daily_new')
             and (cp.get('runtime_failed_at') or '[PAGE_RUNTIME_CHANGED]' in row.error)
@@ -100,7 +100,7 @@ def retry_time(row):
 def limits(db):
     from backend.hd_selection import Settings, Plan
     cfg=db.get(Settings,1)
-    return Plan.model_validate_json(cfg.schedule if cfg else '{}')
+    return Plan.stored(cfg.schedule if cfg else '{}')
 
 
 def starts_today(db,day):
@@ -192,7 +192,7 @@ def tick(recover_id=None):
             if db.scalar(select(c.Capture.id).where(c.Capture.status.in_(['运行中','暂停中']))): return
             monitor=db.get(focus.Plan,1)
             if monitor and monitor.queued: return
-            cp=dict(provider=c.hd_topapi.provider(),category='bathroom-vanities',mode='new',daily_new=True,day=str(now.date()),
+            cp=dict(provider='chrome',category='bathroom-vanities',mode='new',daily_new=True,day=str(now.date()),
                     daily_target=state['left'],monitor=True,url=c.VANITY_SEARCH)
             config=limits(db)
             cp['max_minutes']=config.max_minutes
@@ -203,7 +203,6 @@ def tick(recover_id=None):
                 failed=db.get(c.Capture,state['automatic'])
                 plan.acknowledged=max(plan.acknowledged,failed.id)
                 prior=json.loads(failed.checkpoint)
-                cp['provider']=prior.get('provider','ziniao')
                 cp['resumed_from']=failed.id
                 cp['backoffs']=prior.get('backoffs',0)
                 cp['page_retries']=prior.get('page_retries',0)
@@ -233,7 +232,6 @@ def tick(recover_id=None):
                     cp.update(batch=1,pages=0,batch_added=0,added=0,empty_batches=0,retries=0)
             cp.setdefault('cycle',1)
             if recover_id:
-                cp['provider']=json.loads(old_row.checkpoint).get('provider','ziniao')
                 cp['restart_pending']=True
             row=c.Capture(store_id='27090304716803',session_id='',target_id='',giga_category=focus.CATEGORY,
                 checkpoint=json.dumps(cp),created_at=datetime.now(timezone.utc).isoformat(),

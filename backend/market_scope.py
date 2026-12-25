@@ -140,7 +140,7 @@ def hd_listing(job,root,page,seen,remaining,store,session,tab):
             start,end,total=c.validate_batch_page(dict(offset=offset,retries=0),data)
             break
         except (ValueError,TimeoutError) as exc:
-            if attempt or not c.restartable_page(exc): raise
+            if quality.get("provider") in ("chrome","topapi","playwright") or attempt or not c.restartable_page(exc): raise
             c.confirm_store_connection(store,session)
             c.reconnect_store(store,session,tab,True)
     stamp=lowes.datetime.now().isoformat(timespec='seconds')

@@ -1,0 +1,36 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>HD 商品数据中心</title>
+<style>
+body{margin:auto;max-width:1080px;padding:5vw;background:#f4f5f1;color:#182f32;font:16px/1.6 system-ui}header,section{display:flex;gap:10px;align-items:center;flex-wrap:wrap}header{justify-content:space-between}h1{letter-spacing:-1px}a{color:#12675f}input,button,textarea,pre,article{border:1px solid #ccd6ce;border-radius:9px;padding:12px;background:white;font:inherit;min-width:0}button{cursor:pointer;background:#174945;color:white}button:hover{background:#206a60}textarea{box-sizing:border-box;width:100%;margin:12px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.6 monospace}article{margin:10px 0}small{color:#536768}summary{cursor:pointer}#status{color:#a03b12}#query{flex:1}
+</style>
+<header><h1>HD 商品数据中心</h1><a href="/docs">API 文档 ↗</a></header>
+<section><input id="query" value="Naples" placeholder="关键词、型号或 Internet #"><button onclick="localSearch()">查历史库</button><button onclick="run('/search?q='+encodeURIComponent(query.value))">搜索官网</button></section>
+<p><small>历史库按品类显示最近记录。官网请求失败时不会返回历史报价。</small></p>
+<details><summary>采集商品 · 批量查询 · 导入网页</summary>
+<textarea id="urls" rows="3" placeholder="每行一条商品链接，最多 10 条">https://www.homedepot.com/p/203486567</textarea>
+<section><button onclick="collect()">从官网采集</button><input id="day" type="date" title="网页保存日期"><input id="file" type="file" accept=".html,.htm"><button onclick="upload()">导入保存的 HTML</button></section>
+<p>导入时填写一条对应链接和网页保存日期。成功后按日期、品类和编号更新本地副本。</p></details>
+<p><input type="password" id="key" placeholder="本机 API Key（可选）"></p>
+<p id="status" role="status"></p><div id="out"></div>
+<script>
+const el=id=>document.getElementById(id),query=el('query'),out=el('out'),msg=el('status');
+function localSearch(offset=0){run('/products?q='+encodeURIComponent(query.value)+'&offset='+offset)}
+query.onkeydown=e=>{if(e.key==='Enter')localSearch()}
+function collect(){let urls=el('urls').value.trim().split(/\s+/);urls.length===1?run('/scrape',{url:urls[0]}):run('/batch',{urls})}
+async function upload(){let f=el('file').files[0];if(!f||!el('day').value)return msg.textContent='请选择文件和记录日期';run('/import',{url:el('urls').value.trim(),html:await f.text(),observed_on:el('day').value})}
+function add(parent,tag,text){let node=document.createElement(tag);node.textContent=text;parent.append(node);return node}
+let seq=0;
+async function run(path,data){
+ let n=++seq;out.replaceChildren();msg.textContent='查询中…';
+ try{let r=await fetch('/v1'+path,{method:data?'POST':'GET',headers:{'Content-Type':'application/json','X-API-Key':el('key').value},body:JSON.stringify(data)}),x=await r.json();
+ if(n!==seq)return;
+ msg.textContent=r.ok?(x.items?'本页 '+x.items.length+' 条':'请求完成，请核对各项结果'):'请求失败 · HTTP '+r.status;
+ if(!x.items)return add(out,'pre',JSON.stringify(x,null,2));
+ for(let p of x.items){let a=add(out,'article',''),id=p.internet_number||p.product_id;
+ add(a,'small',[id,p.brand,p.model,p.observed_on||'官网搜索'].filter(Boolean).join('  ·  '));add(a,'p',p.title);
+ add(a,'strong',(p.price_usd??p.price)!=null?'$'+(p.price_usd??p.price)+'  ':'暂无报价 ');
+ if(p.internet_number){add(a,'button','历史快照').onclick=()=>run('/snapshots/'+id)}
+ else add(a,'pre',JSON.stringify(p,null,2))}
+ if(x.next_offset)add(out,'button','下一页').onclick=()=>localSearch(x.next_offset)
+ }catch(e){msg.textContent=String(e)}}
+localSearch()
+</script></html>

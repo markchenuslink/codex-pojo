@@ -71,6 +71,15 @@ class HomeDepotTest(unittest.TestCase):
         self.assertEqual(json.loads(plan.members),{})
         self.assertEqual(hd.status()['picks'],1)
 
+    def test_daily_chrome_provider(self):
+        from backend import hd_daily
+        hd.schedule(hd.Plan(at='00:00',only_new=True,quantity=50,provider='playwright'))
+        with patch.object(c,'lock'), patch.object(hd_daily.threading,'Thread'):
+            hd_daily.tick()
+        row=self.db.scalar(select(c.Capture))
+        self.assertEqual(json.loads(row.checkpoint)['provider'],'chrome')
+        self.assertEqual(hd.status()['plan']['provider'],'chrome')
+
     def test_daily_first_seen_and_stop(self):
         from backend import hd_daily as daily
         from datetime import datetime
