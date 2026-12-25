@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import SupplierScore from './SupplierScore.vue'
 import CandidateBoard from './CandidateBoard.vue'
+import OfferFacts from './OfferFacts.vue'
 import ProductThumbnail from './ProductThumbnail.vue'
 import { computed, ref } from 'vue'
 const props=defineProps<{data:any,library:boolean,platform:string,category:string}>()
@@ -17,7 +18,8 @@ function trend(samples:any[]){
   })
 }
 const match=(text:string)=>text.toLowerCase().includes(query.value.trim().toLowerCase())
-const ready=(r:any)=>r.market.pressure==='竞争较低' && r.market.offers.length>0
+const ready=(r:any)=>r.market.state==='可做' && ['竞争较低','竞争适中'].includes(r.market.pressure)
+const latest=(samples:any)=>Object.entries<any>(samples).sort((a,b)=>b[0].localeCompare(a[0]))[0]?.[1]??{}
 const custom=props.category!=='Bathroom Vanities'
 const sourceKey=props.platform==='Home Depot'?'homedepot':'lowes'
 const review=ref<any>(null)
@@ -27,7 +29,7 @@ function inspect(item:any,offer:any,admission?:any,current?:any){
   const samples=admission?Object.entries(admission.samples).map(([day,v])=>Object.assign({day},v)):item.samples
   const {id,title,url,image,price,high,started}=item
   review.value={
-    status:'待人工或模型复核，尚未调用 AI',admissionDay:admission?.day??null,
+    status:'复核依据',admissionDay:admission?.day??null,
     platform:props.platform,category:props.category,
     [sourceKey]:{id,title,url,image,price,high,started},
     giga:admission?current:offer,
@@ -35,9 +37,9 @@ function inspect(item:any,offer:any,admission?:any,current?:any){
       competition:market,match:offer,rules:admission?.rules??props.data.rules},
     checks:[
       custom?'核对当前 GIGA 类目、功能、规格、材料、配件和图片，标题相似不能确认同款。':'打开 '+props.platform+' 对应商品详情并按 SKU 调取 GIGA 详情。确认具体变体、宽深高、盆数、安装、台面材质、配件和图片；列出相符、冲突、未知及各自证据。关键规格冲突时不可判为同款。',
-      '结合连续五日的评论增长、评分变化和每日价格，检查促销降价或多规格共用评论是否可能解释增长。不能把评论当作销量。',
+      '结合近 14–30 天的日均新增评论、评分和每日价格，检查促销降价或多规格共用评论是否可能解释增长。不能把评论当作销量。',
       '逐个核对同价位竞品的实际配置和售价，判断替代性、差异化和样本覆盖。样本不足时保留不确定性。',
-      '核对库存时点、供货价、运费、平台费和售后成本。成本不全时不得推断净利润。'
+      '核对库存时点、供货价、大件运费、平台扣点和退货破损。费用参数未确认时，利润只能当估算。'
     ],
     output:'分别回答是否可替代、是否有销售潜力。列出支持证据、反证、来源链接或 SKU、采集日期、缺失项以及建议试销、暂缓或排除的理由。'
   }
@@ -59,24 +61,24 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
       <el-input v-model="query" placeholder="搜索 SKU、标题或竞品" clearable style="width:225px"/>
     </div>
     <div v-else class="intro">
-      <div><h2>竞品对标优先级</h2><p>先看规格匹配、竞争和价差，再用连续五日数据验证动销。价差不等于利润，评论不代表销量。</p></div>
+      <div><h2>竞品对标优先级</h2><p>先看有没有货源、赚不赚钱，再用 14–30 天的评论增长定品。评论增长不等于销量。</p></div>
       <el-popover placement="bottom-end" trigger="click" :width="380">
         <template #reference><el-button link type="primary">如何判断优先级？</el-button></template>
-        <b>优先核对条件</b>
-        <p>竞争较低、匹配 ≥80 分、无已知规格差异、售价高于供货价，至少两个有效日且评论和评分未回落。此分组仅供复核，不改变入库条件。</p>
+        <b>分组依据</b>
+        <p>可以推进：规格相符、有库存、扣完费用仍有利润，且竞争不高。待核图：标题没写颜色或材质，需要看图。暂不合适：无利润、库存不足或竞争偏高。</p>
         <p>供应商综合分按 GIGA 评分 60% 和库存活跃度 40% 计算。按综合分排序时，仅有上限或缺分的货源排在已知分数之后。供应商评分不影响默认优先级。</p>
-        <p>在返回的货源中先选正价差，再按差异少、匹配分高、价差大、库存多排序。组内先看动销达标、评论净增、匹配分、有效天数，再看相似款少和价差大。</p>
-    <p v-if="!library">{{category}} 可匹配云仓商品 {{data.stock}} 件。<template v-if="custom">按标题词、尺寸和颜色比对，排除已知尺寸或颜色不相符的商品。至少两项相符且得分 ≥65，需人工复核。</template><template v-else>按宽度 ±1 英寸、盆数、安装方式与台面筛选，至少两项属性相符且匹配分 ≥65。规格来自标题或链接，款式和尺寸需复核。</template></p>
-    <p v-if="!library">可比样本为规格可比、价格区间与参考价 ±25% 重叠且有评分和评论的 {{platform}} 商品。相似款还需规格 ≥65 分、起售价差 ≤10%、评论数差 ≤20%、评分差 ≤0.3 分。至少 {{data.rules.min_peers}} 件可比样本且相似款不超过 {{data.rules.max_similar}} 件才标记竞争较低。评论和评分变化仅作动销参考。</p>
+        <p>组内先看观察阶段，再看日均新增评论、利润和匹配分。</p>
+    <p v-if="!library">{{category}} 可匹配云仓商品 {{data.stock}} 件。<template v-if="custom">按标题词、尺寸和颜色比对，排除已知尺寸或颜色不相符的商品。至少两项相符且得分 ≥65，需人工复核。</template><template v-else>宽度相差超过 1 英寸，或盆数、安装、台面、柜色、材质、是否含镜有冲突的直接排除。至少两项相符且匹配分 ≥65。标题没写清的要看图核对。</template></p>
+    <p v-if="!library">可比样本为规格可比、价格区间与参考价 ±25% 重叠且有评分和评论的 {{platform}} 商品。相似款只看规格（≥65 分）和价格（相差 ≤15%），不看评论多少。相似款超过 {{data.rules.max_similar}} 件算竞争偏高，可比样本少于 {{data.rules.min_peers}} 件算样本不足。同一款的不同颜色合并计算。</p>
       </el-popover>
     </div>
     <el-alert v-if="!library && !data.peer_metrics" type="warning" :closable="false" title="相似款为本地预览快照。重启 Lowe’s 服务后，实时匹配和自动入库将使用新规则。"/>
-    <p v-if="library">按 GIGA SKU 合并，显示最新同步库存及供货价。展开可查看入库时的竞品、五日指标和匹配依据。缺货或已下架的货源仅保留历史参考。</p>
+    <p v-if="library">按 GIGA SKU 合并，显示最新同步库存及供货价。展开可查看入库时的竞品、观察指标、利润和匹配依据。缺货或已下架的货源仅保留历史参考。</p>
     <div v-if="library" class="detail">
-      <b>AI 复核准备 · 尚未接入模型</b>
-      <p>重点监测 {{data.items.length}} 件，其中 {{preview.length}} 件竞争较低且有相似货源，{{preview.filter((r:any)=>r.metrics.days===5).length}} 件已有连续五日数据。候选仅作预览，不计入选品库。</p>
+      <b>入库后由人工确认是否上架</b>
+      <p>重点监测 {{data.items.length}} 件，其中 {{preview.length}} 件有利润且竞争不高，{{preview.filter((r:any)=>r.metrics.screened).length}} 件已过初筛。投入建议在「AI 督导」查看。</p>
       <el-button v-if="preview.length" type="primary" plain @click="inspect(preview[0],preview[0].market.offers[0])">查看候选复核示例</el-button>
-      <p>在「云仓匹配」展开任意商品，可按 SKU 查看并导出复核依据。</p>
+      <p>在「云仓匹配」展开任意商品，可查看利润明细并导出复核依据。</p>
     </div>
     <el-drawer :model-value="!!review" title="竞品与销售潜力复核依据" size="min(680px,95vw)" @close="review=null">
       <template v-if="review">
@@ -90,7 +92,8 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
         <h3>是否有销售潜力</h3>
         <p>可比 {{review.evidence.competition.peers}} 件 · 相似 {{review.evidence.competition.similar}} 件 · {{review.evidence.competition.pressure}}</p>
         <p v-for="x in review.evidence.competition.examples" :key="x.id"><a :href="x.url" target="_blank" rel="noopener">{{x.title}} ↗</a></p>
-        <p>有效 {{review.evidence.metrics.days}} / 5 天 · 评论净增 {{signed(review.evidence.metrics.delta)}}（{{pct(review.evidence.metrics.growth_pct)}}） · 评分变化 {{signed(review.evidence.metrics.gain)}} · 最大单日涨跌幅 {{pct(review.evidence.metrics.daily_max)}}</p>
+        <p>{{review.evidence.metrics.stage??'旧规则入库'}} · 观察 {{review.evidence.metrics.span??review.evidence.metrics.days}} 天 · 评论净增 {{signed(review.evidence.metrics.delta)}} · 日均 {{review.evidence.metrics.daily??'—'}} · 评分变化 {{signed(review.evidence.metrics.gain)}} · 最大单日涨跌幅 {{pct(review.evidence.metrics.daily_max)}}</p>
+        <OfferFacts :offer="review.evidence.match"/>
         <p v-for="s in review.evidence.daily" :key="s.day">{{s.day}}　{{money(s.price)}}　{{s.change}}　评分 {{s.rating}}　评论 {{s.reviews}}</p>
         <p>GIGA 本地同步 {{review.giga?.updated||'时间待核实'}} · 供应商库存 {{review.giga?.stock??'不可用'}} · 供货价 {{money(review.giga?.cost)}}</p>
         <h3>模型需要核实的证据</h3>
@@ -104,8 +107,9 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
         <div class="detail" v-for="ref in row.references" :key="ref.item.id">
           <el-button link type="primary" @click="inspect(ref.item,ref.match,ref,row.product)">查看复核依据</el-button>
           <a :href="ref.item.url" target="_blank" rel="noopener">{{ref.item.title}}</a>
-          <p>{{ref.day}} 入库 · {{ref.match.score}} 分 · {{ref.match.matches.join('、')}} · 参考价 {{money(ref.samples[ref.day].price)}} · 当时供货价 {{money(ref.match.cost)}}</p>
-          <p>评论净增 {{signed(ref.metrics.delta)}}（{{pct(ref.metrics.growth_pct)}}） · 评分变化 {{signed(ref.metrics.gain)}} · 最大单日波动 {{pct(ref.metrics.daily_max)}} · 五日波动 {{pct(ref.metrics.swing)}} · 相似款 {{ref.market.similar}} / 可比 {{ref.market.peers}}</p>
+          <p>{{ref.day}} 入库 · {{ref.match.score}} 分 · {{ref.match.matches.join('、')}} · 参考价 {{money((ref.samples[ref.day]??latest(ref.samples)).price)}} · 当时供货价 {{money(ref.match.cost)}}</p>
+          <OfferFacts :offer="ref.match"/>
+          <p>评论净增 {{signed(ref.metrics.delta)}} · 日均 {{ref.metrics.daily??'—'}} · 评分变化 {{signed(ref.metrics.gain)}} · 最大单日波动 {{pct(ref.metrics.daily_max)}} · 期间波动 {{pct(ref.metrics.swing)}} · 相似款 {{ref.market.similar}} / 可比 {{ref.market.peers}}</p>
           <p v-for="s in trend(Object.entries(ref.samples).map(([day,v])=>Object.assign({day},v)))" :key="s.day">{{s.day}}　{{money(s.price)}}　日涨跌 {{s.change}}　评分 {{s.rating}}　评论 {{s.reviews}}</p>
         </div>
       </template></el-table-column>
@@ -128,10 +132,11 @@ const picks=computed(()=>props.data.library.filter((r:any)=>match([r.sku,r.produ
             <img v-if="p.image_url" :src="p.image_url" loading="lazy" referrerpolicy="no-referrer"/>
             <div><b>{{p.sku}} · <template v-if="!custom">{{p.width}} 英寸 · </template>{{p.score}} 分</b>　{{money(p.cost)}}　库存 {{p.stock}}<br/>{{p.name}}
               <SupplierScore :seller="p.seller"/>
-              <p>相符　{{p.matches.join('、')}}　{{p.differences.length?'差异　'+p.differences.join('、'):''}}</p>
+              <p>相符　{{p.matches.join('、')}}　{{p.differences.length?'差异　'+p.differences.join('、'):''}}{{p.unknown.length?'　标题未写明　'+p.unknown.join('、'):''}}</p>
+              <OfferFacts :offer="p"/>
             </div>
           </div>
-          <p v-if="!row.market.similar">暂无同时符合规格、价格、评论数和评分条件的同平台相似款</p>
+          <p v-if="!row.market.similar">暂无规格和价格都接近的同平台相似款</p>
           <div v-for="x in row.market.examples" :key="x.id" class="offer">
             <ProductThumbnail :src="x.image" :alt="x.title"/>
             <div>同平台相似款 · 规格 {{x.score}} 分　<a :href="x.url" target="_blank" rel="noopener">{{x.title}} ↗</a>

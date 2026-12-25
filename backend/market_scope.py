@@ -151,7 +151,7 @@ def hd_listing(job,root,page,seen,remaining,store,session,tab):
         if (dest.scheme!='https' or dest.netloc!='www.homedepot.com' or dest.path!=urlsplit(root).path
                 or parse_qs(dest.query).get('Nao')!=[str(end)]):
             raise ValueError('下一页与当前类目或分页位置不符')
-    return dict(rows=rows,next=link)
+    return dict(rows=rows,next=link,filters=data.get('filters'))
 
 
 def hd_detail(store,session,tab,item):

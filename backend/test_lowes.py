@@ -184,56 +184,65 @@ class LowesTest(unittest.TestCase):
         self.assertEqual(l.status()['jobs'][0]['state'],'完成')
         self.assertEqual(len(l.items(job)),25)
 
-    def test_five_days_distinct_and_idempotent(self):
+    def test_two_weeks_then_admit_once(self):
         from datetime import date,timedelta
         job=self.job()
-        item=dict(id='123',title='36-in White Single Sink Bathroom Vanity with Quartz Top',price=104)
-        peers=[dict(id=str(i),title='36-in Gray Single Sink Bathroom Vanity with Ceramic Top',rating=4,reviews=50,price=110) for i in range(8)]
-        l.save(job,1,[item,*peers])
-        supply={'G1':dict(sku='G1',name='36 inch White Single Sink Bathroom Vanity with Quartz Top',stock=20,cost=60)}
+        item=dict(id='123',title='36-in White Single Sink Bathroom Vanity with Quartz Top',price=404)
+        l.save(job,1,[item])
+        supply={'G1':dict(sku='G1',name='36 inch White Single Sink Bathroom Vanity with Quartz Top',stock=20,cost=60),
+                'LOW':dict(sku='LOW',name='36 inch White Single Sink Bathroom Vanity with Quartz Top',stock=7,cost=60)}
         self.enterContext(patch.object(l.watch.selection,'supply',return_value=supply))
+        start=date.today()-timedelta(days=13)
         with l.database() as db:
-            l.watch.add(db,'123')
-            for i in range(5):
-                day=date.today()+timedelta(days=i)
-                data=dict(id='123',rating=4.2+i/10,reviews=20+i,price=100+i)
-                l.watch.record(db,'123',data,day)
-                l.watch.record(db,'123',data,day)
-                self.assertEqual(db.execute('SELECT count(*) FROM giga_picks').fetchone()[0],int(i==4))
-                self.assertEqual(db.execute('SELECT count(*) FROM picks').fetchone()[0],0)
-            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0],5)
-        ref=l.selection_report()['library'][0]
-        self.assertEqual(ref['sku'],'G1')
-        self.assertEqual(ref['references'][0]['item']['id'],'123')
-        self.assertEqual(ref['references'][0]['metrics']['growth_pct'],20)
-        self.assertEqual(ref['references'][0]['metrics']['daily_max'],1)
-        self.assertEqual(len(l.items(job)),9)
+            db.execute('INSERT INTO watchlist VALUES(?,?,NULL)',('123',str(start)))
+            for i in range(14):
+                data=dict(id='123',rating=4.3,reviews=20+i,price=400)
+                for _ in range(2): l.watch.record(db,'123',data,start+timedelta(days=i))
+                self.assertEqual(db.execute('SELECT count(*) FROM giga_picks').fetchone()[0],int(i==13))
+            self.assertEqual(db.execute('SELECT count(*) FROM samples').fetchone()[0],14)
+        library=l.selection_report()['library']
+        self.assertEqual([x['sku'] for x in library],['G1'])
+        self.assertEqual(library[0]['references'][0]['metrics']['daily'],1)
+
+    def market(self,peers,stock): return l.watch.selection.Market(peers,stock)
 
     def test_peer_and_inventory_gates(self):
-        s=l.watch.selection
-        product=dict(id='p',title='White Single Sink Bathroom Vanity with Ceramic Top',
+        product=dict(id='p',title='White Single Sink Bathroom Vanity with Ceramic Top',brand='A',
                      url='https://www.lowes.com/pd/White-30-in-vanity/123',rating=4.5,reviews=100,price=150)
-        stock={'G1':dict(sku='G1',name="30'' White Double Sink Bathroom Vanity",stock=10)}
-        peers=[dict(product,id=str(i)) for i in range(8)]
-        r=l.watch.Rules()
-        self.assertEqual(s.Market(peers[:2],stock).evaluate(product,r,product)['pressure'],'样本不足')
-        result=s.Market(peers,stock).evaluate(product,r,product)
-        self.assertEqual(result['pressure'],'竞争偏高')
-        self.assertFalse(result['offers'])
+        stock={'G1':dict(sku='G1',name="30'' White Double Sink Bathroom Vanity",stock=50,cost=50)}
+        peers=[dict(product,id=str(i),brand='B'+str(i),reviews=100+i*9) for i in range(8)]
+        rules=l.watch.Rules(max_similar=3)
+        self.assertEqual(self.market(peers[:2],stock).evaluate(product,rules,product)['pressure'],'样本不足')
+        result=self.market(peers,stock).evaluate(product,rules,product)
+        self.assertEqual((result['pressure'],result['offers'],result['state']),('竞争偏高',[],'无货源'))
         self.assertEqual(result['spec']['width'],30)
 
-    def test_peer_metrics_must_all_be_close(self):
-        product=dict(id='p',title='36-in White Single Sink Bathroom Vanity with Ceramic Top',
-                     price=100,rating=4.5,reviews=100)
-        peers=[dict(product,id=str(i),**change) for i,change in enumerate([
-            dict(price=110,rating=4.2,reviews=120),dict(price=70,high=150),
-            dict(price=111),dict(rating=4.19),dict(reviews=79),dict(reviews=None),dict(rating=None)])]
-        market=l.watch.selection.Market(peers,{})
-        result=market.evaluate(product,l.watch.Rules(),product)
-        self.assertEqual(result['peers'],5)
-        self.assertEqual(result['similar'],1)
-        self.assertEqual(result['examples'][0]['id'],'0')
-        self.assertEqual(market.evaluate(product,l.watch.Rules(),dict(product,reviews=200))['similar'],0)
+    def test_similar_ignores_reviews_and_colour_but_not_price(self):
+        product=dict(id='p',title='36-in White Single Sink Bathroom Vanity with Ceramic Top',brand='A',price=100,rating=4.5,reviews=100)
+        def peer(i,**change): return {**product,'id':str(i),'brand':'B'+str(i),**change}
+        peers=[peer(0,price=110,rating=4.1,reviews=3000),peer(1,reviews=1),
+               peer(2,title='36-in Black Single Sink Bathroom Vanity with Ceramic Top',brand='A'),
+               peer(3,price=120,reviews=60),peer(4,reviews=None),dict(product,id='5',reviews=55)]
+        result=self.market(peers,{}).evaluate(product,l.watch.Rules(),product)
+        self.assertEqual((result['peers'],result['similar'],result['variants']),(4,3,1))
+
+    def test_source_conflicts_profit_and_verdicts(self):
+        product=dict(id='p',title='48-in White Single Sink Freestanding Bathroom Vanity with Ceramic Top',price=600,rating=4.5,reviews=100)
+        def source(sku,name,cost=200,stock=40): return dict(sku=sku,name=name,cost=cost,stock=stock)
+        def run(*rows): return self.market([],{r['sku']:r for r in rows}).evaluate(product,l.watch.Rules(),product)
+        oak=source('OAK',"48'' Freestanding Bathroom Vanity with White Ceramic Sink, Soft-Close Door, Imitative Oak")
+        self.assertEqual(run(oak)['state'],'无货源')
+        self.assertEqual(run(source('M','48 inch White Freestanding Single Sink Bathroom Vanity with Ceramic Top and Mirror'))['state'],'无货源')
+        self.assertEqual(run(source('X','48 inch White Freestanding Single Sink Bathroom Vanity with Ceramic Top',cost=590))['state'],'无利润')
+        self.assertEqual(run(source('L','48 inch White Freestanding Single Sink Bathroom Vanity with Ceramic Top',stock=7))['state'],'库存不足')
+        blank=source('U','48 inch Freestanding Single Sink Bathroom Vanity with Ceramic Top')
+        self.assertEqual(run(blank)['state'],'待核图')
+        self.assertFalse(l.watch.selection.admissible(run(blank)))
+        market=self.market([],{'U':blank})
+        market.verdicts={('p','U'):dict(verdict='同款',reason='',source='AI')}
+        self.assertEqual(market.evaluate(product,l.watch.Rules(),product)['state'],'可做')
+        market.verdicts={('p','U'):dict(verdict='不同款',reason='',source='AI')}
+        self.assertEqual(market.evaluate(product,l.watch.Rules(),product)['state'],'无货源')
 
     def test_supply_only_in_stock(self):
         path=l.DB.with_name('giga.db')
@@ -248,20 +257,24 @@ class LowesTest(unittest.TestCase):
             self.assertEqual(list(rows),['2'])
             self.assertEqual(rows['2']['cost'],50)
 
-    def test_watch_rejects_gaps_drops_and_price_spikes(self):
+    def test_trend_stages(self):
         from datetime import date,timedelta
         today=date.today()
-        days=[str(today-timedelta(days=i)) for i in range(5)]
-        samples={d:dict(price=200,reviews=40-i,rating=4.8-i/10) for i,d in enumerate(days)}
-        def approved():
-            return l.watch.assess(samples,l.watch.Rules(),today)['approved']
-        self.assertTrue(approved())
-        self.assertFalse(l.watch.assess(samples,l.watch.Rules(growth_pct=15),today)['approved'])
-        samples[days[2]]['price']=225
-        self.assertFalse(approved())
-        samples[days[2]]['price']=255
-        self.assertFalse(approved())
-        samples[days[2]].update(price=200,reviews=50)
-        self.assertFalse(approved())
-        del samples[days[2]]
-        self.assertFalse(approved())
+        def judge(days,missing=(),**changes):
+            points={str(today-timedelta(days=i)):dict(price=200,reviews=3000-i,rating=4.2) for i in range(days) if i not in missing}
+            for ago,change in changes.items(): points[str(today-timedelta(days=int(ago[1:])))].update(change)
+            return l.watch.assess(points,l.watch.Rules(),today)
+        self.assertEqual(judge(4)['stage'],'积累中')
+        self.assertEqual(judge(7,missing=(2,5))['stage'],'初筛通过')     # 7 天内 5 天有效即可
+        self.assertEqual(judge(7,missing=(2,4,5))['stage'],'积累中')
+        self.assertEqual(judge(14)['stage'],'已确认')                     # 3000 条评论、4.2 分不变也能通过
+        self.assertIn('评分下跌',judge(14,d0=dict(rating=4.1))['reason'])
+        self.assertIn('单日价格波动过大',judge(14,d3=dict(price=225))['reason'])
+        self.assertIn('评论数明显回落',judge(14,d3=dict(reviews=3200))['reason'])
+        slow={str(today-timedelta(days=i)):dict(price=200,reviews=100-i//5,rating=4.5) for i in range(20)}
+        self.assertTrue(l.watch.assess(slow,l.watch.Rules(growth=1),today)['drop'])
+
+    def test_old_rules_are_upgraded_once(self):
+        old=l.watch.Rules.model_validate_json('{"gain":0.1,"max_similar":3,"detail_limit":6,"rating":4.0}')
+        self.assertEqual((old.max_similar,old.detail_limit,old.rating),(10,200,4.2))
+        self.assertEqual(l.watch.Rules.model_validate_json(l.watch.Rules(max_similar=3).model_dump_json()).max_similar,3)

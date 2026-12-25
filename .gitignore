@@ -16,3 +16,4 @@ webdriver-pilot.json
 .collector-cooldown.*
 market_categories/
 .DS_Store
+.agent/

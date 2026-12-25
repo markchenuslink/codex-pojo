@@ -119,8 +119,8 @@ class FocusTest(unittest.TestCase):
     def test_growth_and_price_are_independent(self):
         today=date.today()
         days={today-timedelta(days=i): self.product(1,i,25-i) for i in range(5)}
-        self.assertFalse(f.assess(days,f.Rules(),today)['approved'])
-        self.assertTrue(f.assess(days,f.Rules(rating_gain=0),today)['approved'])
+        self.assertTrue(f.assess(days,f.Rules(),today)['approved'])
+        self.assertFalse(f.assess(days,f.Rules(rating_gain=0.1),today)['approved'])
         days[today]['rating']=4.6
         result=f.assess(days,f.Rules(),today)
         self.assertTrue(result['approved'])

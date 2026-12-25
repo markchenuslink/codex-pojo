@@ -43,7 +43,7 @@ const latest=computed(()=>tasks.value[0])
           <el-table-column prop="error" label="执行结果"/>
         </el-table>
       </template>
-      <div class="line"><b>有效记录 · {{rows.length}} 条</b> 每件商品最近 5 个有效日
+      <div class="line"><b>有效记录 · {{rows.length}} 条</b> 每件商品最近 30 天的有效记录
         <el-select v-model="day" clearable placeholder="全部日期" aria-label="记录日期" style="width:160px">
           <el-option v-for="date in dates" :key="date" :value="date"/>
         </el-select>

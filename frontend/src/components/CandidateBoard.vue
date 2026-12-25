@@ -14,15 +14,14 @@ function toggle(id:string){
   else expanded.value.add(id)
 }
 const money=(v:any)=>v==null?'—':'$'+Number(v).toFixed(2)
-const signed=(v:any)=>v==null?'—':(v>0?'+':'')+v
 const all=computed<Candidate[]>(()=>props.items.map(candidate))
 const counts=computed(()=>groups.map((_,i)=>all.value.filter(c=>c.group===i).length))
-const options=['优先级','匹配分','供应商综合分','评论净增','售价差额','库存']
+const options=['优先级','单件利润','日均新增评论','匹配分','供应商综合分','库存']
 function metric(c:Candidate){
   switch(sort.value){
     case '匹配分':return c.best?.score
-    case '评论净增':return c.row.metrics.delta
-    case '售价差额':return c.spread
+    case '日均新增评论':return c.row.metrics.daily
+    case '单件利润':return c.profit
     case '供应商综合分':{
       const supplier=suppliersByName.value.get(c.best?.seller)
       return supplier?.upper?null:supplier?.composite
@@ -33,8 +32,8 @@ function metric(c:Candidate){
 const results=computed(()=>{
   const q=query.value.trim().toLowerCase()
   return all.value.filter(c=>(filter.value<0||c.group===filter.value)
-    &&(!only.value||c.best&&c.row.market.pressure==='竞争较低')
-    &&(!q||[c.row.id,c.row.title,...c.offers.flatMap(p=>[p.sku,p.name,p.seller])].join(' ').toLowerCase().includes(q)))
+    &&(!only.value||c.best?.viable&&['竞争较低','竞争适中'].includes(c.row.market.pressure))
+    &&(!q||[c.row.id,c.row.title,...c.offers.flatMap((p:any)=>[p.sku,p.name,p.seller])].join(' ').toLowerCase().includes(q)))
     .sort((a,b)=>(metric(b)??-Infinity)-(metric(a)??-Infinity)||compareCandidates(a,b))
 })
 const shown=computed(()=>results.value.slice((page.value-1)*20,page.value*20))
@@ -52,18 +51,18 @@ function reset(){filter.value=-1;query.value='';only.value=false;sort.value='优
     </div>
     <div class="controls">
       <el-input v-model="query" clearable :prefix-icon="Search" aria-label="搜索竞品" placeholder="搜索标题、编号、SKU 或供应商" style="width:248px"/>
-      <el-checkbox v-model="only">竞争较低且有货源</el-checkbox>
+      <el-checkbox v-model="only">有利润且竞争不高</el-checkbox>
       <span class="count">{{results.length}} 件</span>
       <el-button link @click="reset">重置</el-button>
       <el-select v-model="sort" aria-label="排序依据" style="width:195px"><el-option v-for="s in options" :key="s" :value="s" :label="s==='优先级'?'按优先级排序':s+'从高到低'"/></el-select>
     </div>
-    <div class="grid headings"><span>对标建议</span><span>{{platform}} 参考商品</span><span>GIGA 建议核对货源</span><span>云仓供应商</span><span>售价 − 供货价</span><span>监测与竞争</span><span>操作</span></div>
+    <div class="grid headings"><span>对标建议</span><span>{{platform}} 参考商品</span><span>GIGA 建议核对货源</span><span>云仓供应商</span><span>单件利润</span><span>监测与竞争</span><span>操作</span></div>
     <article v-for="c in shown" :key="c.row.id" :class="'level'+c.group">
       <div class="grid record">
         <div class="decision">
           <strong>{{groups[c.group]}}</strong><span>{{c.reason}}</span>
           <small v-if="c.row.admitted">已入库</small>
-          <small v-else-if="c.row.metrics.approved">动销已达标</small>
+          <small v-else>{{c.row.metrics.stage}}</small>
         </div>
         <div class="pair">
           <ProductThumbnail :src="c.row.image" :alt="c.row.title"/>
@@ -79,19 +78,21 @@ function reset(){filter.value=-1;query.value='';only.value=false;sort.value='优
             <b class="sku" :title="c.best.name">{{c.best.sku}}</b>
             <div><b>{{money(c.best.cost)}}</b> · 库存 {{c.best.stock}}</div>
             <div class="match"><b>匹配 {{c.best.score}} 分</b><meter min="0" max="100" :value="c.best.score"/></div>
-            <small v-if="c.best.differences.length" class="negative">{{c.best.differences.join('、')}}</small>
+            <small v-if="c.best.verdict">{{c.best.verdict.source}}核图：{{c.best.verdict.verdict}}</small>
+            <small v-else-if="c.best.needs_check" class="negative">需看图核对{{c.best.unknown.join('、')}}</small>
+            <small v-if="c.best.on_sale?.exact" class="negative">同货源已有 {{c.best.on_sale.exact}} 个在售</small>
           </div>
         </div>
         <span v-else>未找到匹配 SKU</span>
         <div class="vendor"><SupplierScore v-if="c.best" :seller="c.best.seller"/><span v-else>—</span></div>
         <div class="gap">
-          <b :class="{negative:c.spread!=null&&c.spread<=0}">{{money(c.spread)}}</b>
-          <small v-if="c.spread!=null">未扣运费及平台费</small>
+          <b :class="{negative:c.profit!=null&&!c.best.viable}">{{money(c.profit)}}</b>
+          <small v-if="c.best?.profit">利润率 {{c.best.profit.margin}}%{{c.best.profit.estimated?' · 估算':''}}</small>
         </div>
         <div class="signals">
-          <b :class="{good:c.row.metrics.delta>0}">评论净增 {{signed(c.row.metrics.delta)}}</b>
+          <b :class="{good:c.row.metrics.daily>0}">日均新增评论 {{c.row.metrics.daily??'—'}}</b>
           <div>{{c.row.market.pressure}} · 相似 {{c.row.market.similar}} / 可比 {{c.row.market.peers}}</div>
-          <small :title="c.row.metrics.reason">有效 {{c.row.metrics.days}}/5 天 · {{c.row.metrics.approved?'达标':c.row.metrics.days<5?'监测中':'未达标'}}</small>
+          <small :title="c.row.metrics.reason">观察 {{c.row.metrics.span}} 天，近 7 天有效 {{c.row.metrics.days}} 天</small>
         </div>
         <div class="actions">
           <el-button v-if="c.best" type="primary" plain size="small" @click="$emit('inspect',c.row,c.best)">复核依据</el-button>
@@ -147,7 +148,7 @@ meter::-webkit-meter-optimum-value{background:#4774d6}
 @container(max-width:950px){
 .headings{display:none}.record{grid-template-columns:1fr 1fr;gap:14px}
 .decision,.actions{grid-column:1/-1;display:flex;align-items:center;gap:12px}
-.more{margin:0}.signals{grid-column:1/-1}.gap:before{content:'售价 − 供货价'}.tiers button{flex-direction:column}.tiers span:before{display:none}
+.more{margin:0}.signals{grid-column:1/-1}.gap:before{content:'单件利润'}.tiers button{flex-direction:column}.tiers span:before{display:none}
 }
 @container(max-width:560px){.tiers{grid-template-columns:repeat(3,1fr)}.record{grid-template-columns:1fr}.count{margin-left:0}}
 </style>

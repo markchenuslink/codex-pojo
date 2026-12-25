@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select, Text
 from sqlalchemy.orm import Mapped, mapped_column
 from backend.chrome_reader import cooling
-from backend import competitors as c, focus, hd_daily, lowes_watch as watch, lowes_selection as selection
+from backend import funnel, competitors as c, focus, hd_daily, lowes_watch as watch, lowes_selection as selection
 
 router = APIRouter(prefix='/api/hd')
 
@@ -58,14 +58,7 @@ def settings(db):
 
 
 def rules(plan):
-    raw=json.loads(plan.rules)
-    if 'gain' not in raw:
-        raw['gain']=raw.get('rating_gain',.1)
-        # Replace only the legacy defaults, retaining customized thresholds.
-        for field in ('min_peers','max_similar'):
-            if raw.get(field)==getattr(focus.Rules(),field):
-                raw.pop(field)
-    return watch.Rules(**raw)
+    return watch.Rules(**json.loads(plan.rules))
 
 
 def product(pid,item):
@@ -74,7 +67,8 @@ def product(pid,item):
         m=re.search(r'(?:^|\n)\$\s*([\d,]+)\s*\.\s*(\d{2})(?=\n|$)',item.get('text') or '')
         if m: price=float(m[1].replace(',','')+'.'+m[2])
     return dict(id=pid,title=item.get('title') or pid,url=item.get('url'),image=item.get('image_url'),
-                price=price,rating=item.get('rating'),reviews=item.get('reviews'),started=item['captured_at'])
+                price=price,rating=item.get('rating'),reviews=item.get('reviews'),started=item['captured_at'],
+                brand=item.get('brand'),model=item.get('model'))
 
 
 def jobs(db):
@@ -161,11 +155,11 @@ def report(db,market=False,admit=False):
     admitted=dict(db.execute(select(Pick.pid,Pick.day)).all())
     stock=selection.supply() if market else {}
     pool={pid:product(pid,p) for pid,p in latest.items()}
-    engine=selection.Market(pool.values(),stock) if market else None
+    engine=selection.Market(pool.values(),stock,'hd') if market else None
     rows=[]
     for pid in members:
         if pid not in pool: continue
-        days=sorted((d for d in history[pid] if str(d)>=joined.get(pid,'') and watch.valid(history[pid][d])),reverse=True)[:5]
+        days=sorted((d for d in history[pid] if str(d)>=joined.get(pid,'') and watch.valid(history[pid][d])),reverse=True)[:watch.WINDOW]
         samples={str(d):{k:history[pid][d][k] for k in ('price','rating','reviews')} for d in days}
         metrics=watch.assess(samples,rule,date.today())
         item=pool[pid]
@@ -173,10 +167,12 @@ def report(db,market=False,admit=False):
         if engine:
             result=engine.evaluate(item,rule,row['samples'][0] if days else item)
             row['market']=result
-            if admit and pid not in admitted and metrics['approved'] and result['pressure']=='竞争较低' and result['offers']:
+            offers=selection.admissible(result) if admit and pid not in admitted and metrics['approved'] else []
+            if offers:
                 day=str(date.today())
+                result['offers']=offers
                 evidence=dict(item=item,day=day,samples=samples,metrics=metrics,market=result,rules=rule.model_dump())
-                for offer in result['offers']:
+                for offer in offers:
                     db.add(Pick(pid=pid,sku=offer['sku'],day=day,evidence=json.dumps(evidence,ensure_ascii=False)))
                 admitted[pid]=day
         rows.append(row)
@@ -217,7 +213,7 @@ def matching():
 def save_rules(req:watch.Rules):
     with focus.guard,c.SessionLocal() as db:
         plan=focus.get_plan(db)
-        plan.rules=json.dumps({**json.loads(plan.rules),**req.model_dump(),'rating_gain':req.gain,'days':5,'gaps':0})
+        plan.rules=json.dumps({**json.loads(plan.rules),**req.model_dump(),'rating_gain':0,'days':5,'gaps':0})
         db.commit()
 
 
@@ -260,7 +256,8 @@ def fill(limit:int=100):
         pool=[p for p in listings(db) if p['id'] in valid and p['id'] not in avoid and watch.valid(p) and not p['picked']]
         def rank(p):
             return (p['reviews']>=rule.reviews and p['rating']>=rule.rating,p['reviews']>=rule.reviews,p['rating'],p['reviews'])
-        ids=[p['id'] for p in sorted(pool,key=rank,reverse=True)[:limit]]
+        market=funnel.market_for([product(k,v) for k,v in valid.items()],'hd')
+        ids=[p['id'] for p in funnel.first_ready(sorted(pool,key=rank,reverse=True),market,rule,'hd',focus.CATEGORY,limit)]
         change_members(db,ids,True)
         return dict(added=len(ids))
 

@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
+from backend import pacing
 from backend.public_browser import AccessBlocked, Reader
 
 ADDRESS = ("127.0.0.1", 18765)
@@ -104,10 +105,13 @@ def request(kind, url):
     if left:
         raise AccessBlocked(f"访问受限冷却中，约 {left // 60 + 1} 分钟后可再试，本次未打开网页")
     pace(site)
+    if kind.endswith("_detail"):
+        pacing.spend(site)
     try:
         return exchange(kind, url, parsed)
     except AccessBlocked:
         block(site)
+        pacing.denied(site)
         raise
     finally:
         _last[site] = time.monotonic()

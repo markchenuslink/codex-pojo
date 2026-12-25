@@ -12,7 +12,8 @@ import threading
 from datetime import date, datetime, timedelta
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+from backend import funnel, pacing
 
 
 DETAIL = base64.b64encode(b"""(() => {
@@ -40,14 +41,27 @@ class Rules(BaseModel):
     at: str = Field('09:00',pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
     rating: float = Field(4.2,ge=0,le=5)
     reviews: int = Field(10,ge=0)
-    growth: int = Field(2,ge=0)
-    gain: float = Field(0.1,ge=0,le=5)
+    growth: int = Field(2,ge=0)                       # 初筛：近 7 天评论净增
+    pace: float = Field(0.4,ge=0,le=1000)             # 定品：日均新增评论
+    decide_days: int = Field(14,ge=7,le=30)           # 定品至少观察的天数
     swing: float = Field(15,ge=0,le=500)
     daily_limit: float = Field(10,ge=0,le=500)
     growth_pct: float = Field(0,ge=0,le=10000)
     min_peers: int = Field(8,ge=3,le=500)
-    max_similar: int = Field(3,ge=0,le=500)
-    detail_limit: int = Field(leaders.DETAIL_LIMIT,ge=0,le=200)
+    max_similar: int = Field(10,ge=0,le=500)
+    min_stock: int = Field(20,ge=0,le=100000)
+    new_reviews: int = Field(3,ge=1,le=1000)          # 新品通道的最少评论
+    new_slots: int = Field(10,ge=0,le=200)            # 新品通道每次最多入围
+    detail_limit: int = Field(200,ge=0,le=200)        # 每日详情上限，实际额度由 pacing 调整
+    v: int = 2
+
+    @model_validator(mode='before')
+    @classmethod
+    def upgrade(cls,raw):
+        """v1 used a 4.0 rating gate, counted similar products differently and capped details at 6."""
+        if isinstance(raw,dict) and 'v' not in raw and ('gain' in raw or 'rating_gain' in raw):
+            raw={k:x for k,x in raw.items() if k not in ('max_similar','detail_limit','min_peers','rating')}
+        return raw
 
 
 def init(db):
@@ -70,47 +84,64 @@ def valid(p):
         p['price']>0 and 0<p['rating']<=5 and p['reviews']>=0 and int(p['reviews'])==p['reviews'])
 
 
+WINDOW = 30
+
+
 def assess(history,rules,today):
-    samples=[]
-    cursor = today if str(today) in history else today-timedelta(days=1)
-    for i in range(5):
-        day=str(cursor-timedelta(days=i))
-        if day not in history or not valid(history[day]): break
-        samples.insert(0,history[day])
-    reasons=[]
-    if len(samples)<5: reasons.append(f'还需 {5-len(samples)} 个连续有效日')
-    if str(today) not in history: reasons.append('今日待测')
-    delta=gain=swing=growth_pct=daily_max=weekly=None
-    if samples:
-        last=samples[-1]
+    """Two steps. Screening: 5 valid days within 7. Decision: 14 to 30 days of steady new reviews."""
+    points=sorted((date.fromisoformat(d),x) for d,x in history.items() if valid(x))
+    points=[(d,x) for d,x in points if today-timedelta(days=WINDOW-1)<=d<=today]
+    recent=[(d,x) for d,x in points if d>today-timedelta(days=7)]
+    reasons,later=[],[]
+    if len(recent)<5: reasons.append(f'近 7 天有效 {len(recent)}/5 天')
+    if not points or (today-points[-1][0]).days>1: reasons.append('最近两天缺测')
+    out=dict(days=len(recent),total=len(points),span=0,delta=None,recent_delta=None,daily=None,weekly=None,gain=None,swing=None,
+             growth_pct=None,daily_max=None,trend=None)
+    if points:
+        first,last=points[0][1],points[-1][1]
+        span=(points[-1][0]-points[0][0]).days
+        out['span']=span+1
         if last['rating']<rules.rating: reasons.append('评分不足')
         if last['reviews']<rules.reviews: reasons.append('评论总数不足')
-        if len(samples)>1:
-            delta=last['reviews']-samples[0]['reviews']
-            weekly=round(delta*7/(len(samples)-1),1)
-            if samples[0]['reviews']>0:
-                growth_pct=100*delta/samples[0]['reviews']
-            if rules.growth_pct and (growth_pct is None or growth_pct<rules.growth_pct):
+        if span:
+            delta=last['reviews']-first['reviews']
+            out.update(delta=delta,daily=round(delta/span,2),weekly=round(delta*7/span,1),gain=round(last['rating']-first['rating'],4))
+            if first['reviews']>0: out['growth_pct']=round(100*delta/first['reviews'],2)
+            if out['gain']<0: reasons.append('评分下跌')
+            prices=[x['price'] for _,x in points]
+            out['daily_max']=round(max(abs(b-a)*100/a for a,b in zip(prices,prices[1:])),2)
+            out['swing']=round(100*(max(prices)-min(prices))/prices[0],2)
+            if out['daily_max']>rules.daily_limit: reasons.append('单日价格波动过大')
+            if out['swing']>rules.swing: reasons.append('价格波动过大')
+            # 平台偶尔删除个别评论，小幅回落不算异常
+            if any(a['reviews']-b['reviews']>max(2,a['reviews']*.02) for (_,a),(_,b) in zip(points,points[1:])):
+                reasons.append('评论数明显回落')
+        if len(recent)>1:
+            out['recent_delta']=recent[-1][1]['reviews']-recent[0][1]['reviews']
+            if out['recent_delta']<rules.growth: reasons.append('近 7 天评论增量不足')
+            if rules.growth_pct and (out['growth_pct'] is None or out['growth_pct']<rules.growth_pct):
                 reasons.append('评论增幅不足或基数为零')
-            gain=round(last['rating']-samples[0]['rating'],4)
-            prices=[s['price'] for s in samples]
-            daily_max=max(abs(b-a)*100/a for a,b in zip(prices,prices[1:]))
-            if daily_max>rules.daily_limit: reasons.append('单日价格波动过大')
-            swing=round(100*(max(prices)-min(prices))/prices[0],6)
-            if delta<rules.growth: reasons.append('评论增量不足')
-            if gain<rules.gain: reasons.append('评分增幅不足')
-            if swing>rules.swing: reasons.append('价格波动过大')
-            if any(a['reviews']>b['reviews'] for a,b in zip(samples,samples[1:])):
-                reasons.append('评论数回落')
-    return dict(days=len(samples),delta=delta,weekly=weekly,gain=gain,swing=round(swing,2) if swing is not None else None,
-                growth_pct=round(growth_pct,2) if growth_pct is not None else None,
-                daily_max=round(daily_max,2) if daily_max is not None else None,
-                approved=not reasons,reason='、'.join(reasons) or '达标')
+            before=[p for p in points if p[0]<=recent[0][0]]
+            if len(before)>2:
+                gap=(before[-1][0]-before[0][0]).days
+                old=(before[-1][1]['reviews']-before[0][1]['reviews'])/max(1,gap)
+                new=out['recent_delta']/max(1,(recent[-1][0]-recent[0][0]).days)
+                out['trend']='加速' if new>old*1.3 else '放缓' if new<old*.7 else '平稳'
+    if out['span']<rules.decide_days: later.append(f"已观察 {out['span']}/{rules.decide_days} 天")
+    elif out['total']<out['span']*5/7: later.append(f"有效 {out['total']}/{out['span']} 天，缺测偏多")
+    if out['daily'] is not None and out['span']>=rules.decide_days and out['daily']<rules.pace: later.append(f"日均新增评论 {out['daily']}，低于 {rules.pace}")
+    screened=not reasons
+    approved=screened and not later
+    stage='已确认' if approved else '初筛通过' if screened else '积累中' if len(recent)<5 else '初筛未过'
+    return dict(out,screened=screened,approved=approved,stage=stage,
+                drop=out['span']>=rules.decide_days and not approved and (out['daily'] or 0)<rules.pace/2,
+                reason='、'.join(reasons+later) or '达标')
 
 
 def history(db,pid,joined):
+    since=str(date.today()-timedelta(days=WINDOW-1))
     return {r['day']:json.loads(r['body']) for r in db.execute(
-        'SELECT * FROM samples WHERE pid=? AND day>=? ORDER BY day DESC LIMIT 5',(pid,joined))}
+        'SELECT * FROM samples WHERE pid=? AND day>=? AND day>=? ORDER BY day DESC',(pid,joined,since))}
 
 
 def record(db,pid,data,today):
@@ -213,6 +244,33 @@ def read_hot(database,reader,day):
     return added,failed
 
 
+def earlier(db,job):
+    """First recorded review count per product, to spot young listings that are growing."""
+    return {r[0]:json.loads(r[1]).get('reviews') for r in db.execute(
+        'SELECT pid,body,min(job) FROM observations WHERE job<? GROUP BY pid',(job,))}
+
+
+def plan_details(db,rows,day):
+    """Today's detail pages in priority order, within the site's adaptive allowance."""
+    rules=Rules.model_validate_json(db.execute('SELECT rules FROM watch_config').fetchone()[0])
+    platform=selection.platform_key()
+    market=funnel.market_for(selection.catalog(db),platform)
+    entries,todo=[],{}
+    for r in rows:
+        samples=history(db,r['pid'],r['joined'])
+        if str(day) in samples: continue
+        item=json.loads(r['body'])
+        state=None
+        if market.stock:
+            result=market.evaluate(item,rules,samples[max(samples)] if samples else item)
+            state=result['state']
+            funnel.remember(platform,scope.category(),item,result)
+        todo[r['pid']]=item
+        entries.append(dict(id=r['pid'],manual=False,state=state,days={date.fromisoformat(d) for d in samples}))
+    ids,waiting,idle=funnel.schedule(entries,day,pacing.status(platform,rules.detail_limit)['left'])
+    return [todo[i] for i in ids],waiting,idle
+
+
 def store_hot(database,found,day):
     with database() as db:
         job=db.execute("INSERT INTO jobs(started,done,state,message) VALUES(?,?,'完成','热款榜单')",
@@ -224,8 +282,11 @@ def store_hot(database,found,day):
         skip=set(known)|{r[0] for r in db.execute('SELECT pid FROM dismissed')}
         gone=[json.loads(r[0]) for r in db.execute("""SELECT body FROM observations JOIN dismissed USING(pid)
             GROUP BY pid HAVING job=max(job)""")]
-        new=leaders.candidates([v for k,v in found.items() if k not in skip],list(known.values())+gone,
-                               rules.rating,rules.reviews,valid)
+        fresh=[v for k,v in found.items() if k not in skip]
+        new=leaders.candidates(fresh,list(known.values())+gone,rules.rating,rules.reviews,valid)
+        new+=leaders.rising(fresh,list(known.values())+gone+new,earlier(db,job),rules,valid)
+        market=funnel.market_for(selection.catalog(db),selection.platform_key())
+        new,_=funnel.gate(new,market,rules,selection.platform_key(),scope.category())
         for item in new: add(db,item['id'])
     for pid,row in found.items():
         with database() as db:
@@ -245,17 +306,13 @@ def run(database,guard):
             message=f'热款新入围 {added} 款'+(f' · 榜单读取失败 {len(failed)} 页（{failed[0]}）' if failed else '')
         with database() as db:
             rows=[r for r in members(db) if not r['approved']]
-            todo=[json.loads(r['body']) for r in rows if str(day) not in history(db,r['pid'],r['joined'])]
-            limit=Rules.model_validate_json(db.execute('SELECT rules FROM watch_config').fetchone()[0]).detail_limit
-            done=len(rows)-len(todo) if hot else 0
-            if hot:
-                # 榜单已覆盖大部分商品，只补查最久没有数据的几件
-                last={r[0]:r[1] for r in db.execute('SELECT pid,max(day) FROM samples GROUP BY pid')}
-                todo.sort(key=lambda p:last.get(p['id'],''))
-                miss=max(0,len(todo)-limit)
-                todo=todo[:limit]
+            pending=sum(str(day) not in history(db,r['pid'],r['joined']) for r in rows)
+            done=len(rows)-pending
+            todo,miss,idle=plan_details(db,rows,day)
+        if idle: message+=f' · {idle} 款无货源或无利润，不占详情额度'
+        if miss: message+=f' · {miss} 款超出今日额度，排到明天'
         if not todo:
-            if not hot: message='今日无待测商品'
+            if not pending: message+=' · 今日已全部采齐'
             return
         for n,item in enumerate(todo,1):
             with database() as db:

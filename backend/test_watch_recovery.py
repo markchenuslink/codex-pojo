@@ -4,7 +4,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 from unittest.mock import patch
-from backend import lowes as app, lowes_watch as watch
+from backend import agent_store, lowes as app, lowes_watch as watch
 from backend.chrome_reader import AccessBlocked
 
 
@@ -13,6 +13,8 @@ class WatchRecoveryTest(unittest.TestCase):
         root=self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(app,'DB',Path(root)/'watch.db'))
         self.enterContext(patch.object(watch,'hot_pages',return_value=[]))
+        self.enterContext(patch.object(agent_store,'DB',Path(root)/'agent.db'))
+        self.enterContext(patch.object(watch.selection,'supply',return_value={}))
         app.init()
         with app.database() as db:
             job=db.execute("INSERT INTO jobs(state,started) VALUES('完成','today')").lastrowid

@@ -68,7 +68,7 @@ def allowed(role, method, path):
         return False
     if method == 'POST':
         return bool(re.fullmatch(
-            r'/api/(selection/run|listings(/\d+/(generate|review))?|'
+            r'/api/(selection/run|agent/(decide|verdict)|listings(/\d+/(generate|review))?|'
             r'competitors/(category-runs|captures(/\d+/(pause|resume))?)|'
             r'sheets/(import|images|fields|xlsx|templates/(list|preview)|'
             r'review/(settings|queue|progress|export|generate|identify|ocr)))|'

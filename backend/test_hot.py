@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import patch
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
-from backend import main, chrome_reader as reader, competitors as c, focus, hot, lowes, lowes_watch as watch
+from backend import main, agent_store, chrome_reader as reader, competitors as c, focus, hot, lowes, pacing, lowes_watch as watch
 
 
 def card(pid,brand,title,reviews=100,rating=4.5,price=500):
@@ -43,6 +43,7 @@ class CooldownTest(unittest.TestCase):
     def setUp(self):
         root=self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(reader,'COOLDOWN_FILE',Path(root)/'c.json'))
+        self.enterContext(patch.object(agent_store,'DB',Path(root)/'agent.db'))
         self.enterContext(patch.dict(reader._last,clear=True))
 
     def test_denial_blocks_only_that_site_without_opening_pages(self):
@@ -67,6 +68,9 @@ class HomeDepotTest(unittest.TestCase):
         engine=create_engine('sqlite://',connect_args={'check_same_thread':False})
         c.Base.metadata.create_all(engine)
         self.Session=sessionmaker(engine)
+        root=self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(agent_store,'DB',Path(root)/'agent.db'))
+        self.enterContext(patch.object(watch.selection,'supply',return_value={}))
 
     def run_job(self,pages,urls=None):
         calls=[]
@@ -110,8 +114,8 @@ class HomeDepotTest(unittest.TestCase):
             db.add(c.Capture(store_id='',session_id='',target_id='',created_at='2026-01-01T00:00:00+00:00',status='完成',
                              giga_category=focus.CATEGORY,data=json.dumps(old)))
             focus.get_plan(db).members=json.dumps({x['product_id']:'手动' if x['product_id']=='109' else '热款' for x in old}); db.commit()
-        state,message,members,calls=self.run_job([[card('100','B100','Old 30 in.')]],['u'])
-        self.assertEqual(len(calls)-1,hot.DETAIL_LIMIT)
+        with patch.object(pacing,'START',6): state,message,members,calls=self.run_job([[card('100','B100','Old 30 in.')]],['u'])
+        self.assertEqual(len(calls)-1,6)
         self.assertEqual(calls[1],'109')
         self.assertNotIn('100',calls)
         self.assertIn('缺测 3 款',message)
@@ -122,7 +126,9 @@ class LowesTest(unittest.TestCase):
         root=self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(lowes,'DB',Path(root)/'hot.db'))
         self.enterContext(patch.object(reader,'COOLDOWN_FILE',Path(root)/'c.json'))
+        self.enterContext(patch.object(agent_store,'DB',Path(root)/'agent.db'))
         lowes.init()
+        self.enterContext(patch.object(watch.selection,'supply',return_value={}))
 
     def row(self,pid,brand,title,reviews=30,rating=4.5):
         return dict(id=pid,brand=brand,title=title,reviews=reviews,rating=rating,price=300,url=f'https://www.lowes.com/pd/x/{pid}')

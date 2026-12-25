@@ -8,14 +8,17 @@ const open=ref(false)
 const fields=[
   {key:'rating',label:'最低评分',max:5,step:0.1},
   {key:'reviews',label:'最少评论',integer:true},
-  {key:'growth',label:'评论净增 ≥',integer:true},
-  {key:'gain',label:'评分增幅 ≥',max:5,step:0.1},
-  {key:'growth_pct',label:'评论增幅 ≥ (%)',max:10000},
+  {key:'growth',label:'近 7 天新增评论 ≥',integer:true},
+  {key:'decide_days',label:'定品观察天数',min:7,max:30,integer:true},
+  {key:'pace',label:'日均新增评论 ≥',max:1000,step:0.1},
+  {key:'min_stock',label:'云仓库存 ≥',max:100000,integer:true},
   {key:'swing',label:'价格波动 ≤ (%)',max:500},
   {key:'daily_limit',label:'单日涨跌幅 ≤ (%)',max:500},
   {key:'min_peers',label:'最少可比款',min:3,max:500,integer:true},
   {key:'max_similar',label:'最多相似款',max:500,integer:true},
-  {key:'detail_limit',label:'每天补查详情 ≤',max:200,integer:true}
+  {key:'detail_limit',label:'每天补查详情 ≤',max:200,integer:true},
+  {key:'new_reviews',label:'新品最少评论',min:1,max:1000,integer:true},
+  {key:'new_slots',label:'新品每次入围 ≤',max:200,integer:true}
 ]
 const digits=(n:number)=>String(n).padStart(2,'0')
 function setTime(index:number,value:string){
@@ -39,13 +42,13 @@ function setTime(index:number,value:string){
       <el-button type="primary" plain :disabled="busy||fields.some(f=>rules[f.key]==null)" @click="$emit('save')">保存设置</el-button>
     </div>
     <div v-if="open" class="panel">
-      <b>连续 5 天动销达标、竞争较低且匹配有货 GIGA SKU 时入库</b>
+      <b>先初筛（7 天内 5 天有效），再观察 14–30 天定品。有利润、有库存、竞争不高才入库，上架仍需人工确认</b>
       <div class="fields">
         <div v-for="f in fields" :key="f.key">{{f.label}}
           <el-input-number v-model="rules[f.key]" :aria-label="f.label" :min="f.min??0" :max="f.max" :step="f.step??1" :precision="f.integer?0:undefined"/>
         </div>
       </div>
-      <small>{{hot?'每天读 4 页热门榜（'+(hd?'4 星以上':'第三方卖家')+'，全部及 24/30/36 英寸），自动加入评分和评论达标的非自有品牌款，同款只留一个。掉出榜单的商品按上限补查详情。':'按本机自然日取一次详情，'}}缺测会中断连续天数。第 5 天起滚动评估，评论数不能回落。价格波动按最高价与最低价的差除以首日价格计算。入库后停止监测。{{hd?'详情无数据时重试一次。':''}}遇到 403 或验证立即停止，同一网站 1 小时内不再打开。</small>
+      <small>{{hot?'每天读热门榜（'+(hd?'4 星以上':'第三方卖家')+'，全部及 24/30/36 英寸），自动加入评分和评论达标的非自有品牌款，同款只留一个。近期新出现、评论在增长的商品走新品通道。':'每天读一次详情。'}}评分只作门槛，不要求上涨，但不能下跌。没有可用货源的商品不占采集额度。详情额度从每天 40 页开始，跑满且没有受限就逐日增加，受限则减半。{{hd?'详情无数据时重试一次。':''}}遇到 403 或验证立即停止，同一网站 1 小时内不再打开。</small>
     </div>
   </div>
 </template>

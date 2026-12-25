@@ -21,8 +21,11 @@ const viewer=computed(()=>user.value?.role==='viewer')
 const base=import.meta.env.PROD?(props.hd?'/api/hd':'/lowes'):props.hd?'http://127.0.0.1:8000/api/hd':'http://127.0.0.1:8002'
 const api=axios.create({baseURL:base+(custom?'/categories':''),params:custom?{category:props.category}:{},timeout:15000})
 protect(api)
-const editEntry=ref(false),entry=ref('')
-function openEntry(){entry.value=status.value.entry;editEntry.value=true}
+const editEntry=ref(false),entry=ref(''),splits=ref('')
+function openEntry(){entry.value=status.value.entry;splits.value=(status.value.splits??[]).join('\n');editEntry.value=true}
+const splitList=computed(()=>splits.value.split('\n').map(x=>x.trim()).filter(Boolean))
+const splitIdeas=computed<string[]>(()=>(status.value.split_ideas??[]).filter((u:string)=>!splitList.value.includes(u)))
+const splitName=(u:string)=>decodeURIComponent(new URL(u).pathname).split('/').filter(x=>x&&!x.startsWith('N-')).slice(1).join(' / ')
 const status = ref<any>({jobs:[],plan:{},count:0,picks:0})
 const quota=computed(()=>status.value.daily_new)
 function recoveryLabel(row:any){
@@ -72,7 +75,7 @@ const ranges=ref<Ranges>({})
 const expanded=ref(false), state=ref(''), sortKey=ref(''), asc=ref(false)
 const rangeFields=computed<Record<string,string>>(()=>({
   price:'起售价 ($)',rating:'评分',reviews:'评论数',
-  ...(monitoring.value?{'metrics.days':'有效日','metrics.delta':'评论净增','metrics.weekly':'每周评论','metrics.gain':'评分变化','metrics.swing':'价格波动 (%)'}:{'delta.reviews':'评论变化'})
+  ...(monitoring.value?{'metrics.days':'近 7 天有效','metrics.span':'观察天数','metrics.recent_delta':'近 7 天新增评论','metrics.daily':'日均新增评论','metrics.swing':'价格波动 (%)'}:{'delta.reviews':'评论变化'})
 } as Record<string,string>))
 const sortFields=computed(()=>({...rangeFields.value,title:'商品名称',started:'采集时间'}))
 const rangeCount=computed(()=>Object.values(ranges.value).filter(r=>r.min!=null||r.max!=null).length)
@@ -88,8 +91,8 @@ const watchRows=computed<any[]>(()=>{
     switch(state.value){
       case '待监测':return !r.admitted&&!measuredToday
       case '今日已测':return measuredToday
-      case '动销达标':return !r.admitted&&r.metrics.approved
-      case '未达标':return !r.admitted&&!r.metrics.approved
+      case '已确认':case '初筛通过':case '积累中':case '初筛未过':return !r.admitted&&r.metrics.stage===state.value
+      case '建议移出':return !r.admitted&&!!r.metrics.drop
       case '已入库':return !!r.admitted
       default:return true
     }
@@ -255,7 +258,7 @@ onUnmounted(()=>window.clearInterval(timer))
     <div v-if="!collecting && view!=='云仓匹配'" class="summary">
       <template v-if="view==='重点监测'">
         <div>今日有效 / 待跟踪<strong>{{measured}} / {{tracked.length}}</strong></div>
-        <div>五日达标入库<strong>{{focus.items.length-tracked.length}}</strong></div>
+        <div>已入选品库<strong>{{focus.items.length-tracked.length}}</strong></div>
         <div>每日监测<strong>{{focus.rules?.enabled?focus.rules.at:'未启用'}}</strong></div>
         <div>当前状态<strong>{{focus.running?'监测中':focus.queued?'排队中':'空闲'}}</strong></div>
       </template>
@@ -276,7 +279,12 @@ onUnmounted(()=>window.clearInterval(timer))
       <el-dialog v-model="editEntry" :title="platform+' · '+category" width="min(570px,94vw)">
         <p>填写 {{hd?'Home Depot /b/ 类目或 /s/ 搜索':'Lowe’s /pl/ 类目'}}首页地址，不含页码和筛选参数。留空恢复按 GIGA 类目名搜索。修改后保留历史商品，旧断点不再续采。</p>
         <el-input v-model="entry" clearable placeholder="粘贴平台类目首页链接"/>
-        <template #footer><el-button @click="editEntry=false">取消</el-button><el-button type="primary" :loading="busy" @click="act('/entry',{url:entry},'put')">保存入口</el-button></template>
+        <p style="margin-top:18px">拆分入口：平台一次翻页看不全整个类目，可按品牌、价格段再加几个入口，每行一个。每天轮流采集，重复商品只算一次。</p>
+        <el-input v-model="splits" type="textarea" :rows="4" aria-label="拆分入口" placeholder="每行一个链接"/>
+        <template v-if="splitIdeas.length"><p>页面上发现的筛选入口，点一下加入：</p>
+          <div class="ideas"><el-button v-for="u in splitIdeas" :key="u" size="small" :title="u" @click="splits=[...splitList,u].join('\n')">{{splitName(u)}}</el-button></div>
+        </template>
+        <template #footer><el-button @click="editEntry=false">取消</el-button><el-button type="primary" :loading="busy" @click="act('/entry',{url:entry,splits:splitList},'put')">保存入口</el-button></template>
       </el-dialog>
       <el-alert v-if="online && !status.collection_limits" type="warning" :closable="false" title="当前采集服务版本较旧，请重启后台以启用时长、次数和评价筛选。"/>
       <div class="tools"><el-tag>普通 Chrome</el-tag>列表采集只读取商品卡片。重点监测只打开名单内当日缺测的商品详情。
@@ -362,13 +370,13 @@ onUnmounted(()=>window.clearInterval(timer))
           <el-table-column label="价格 ($)" prop="price" sortable="custom" width="108"><template #default="{row}">{{row.price??'—'}}</template></el-table-column>
           <el-table-column label="评分" prop="rating" sortable="custom" width="82"><template #default="{row}">{{row.rating??'—'}}</template></el-table-column>
           <el-table-column label="评论数" prop="reviews" sortable="custom" width="96"><template #default="{row}">{{row.reviews??'—'}}</template></el-table-column>
-          <el-table-column label="有效日" prop="metrics.days" sortable="custom" width="96"><template #default="{row}">{{row.metrics.days+' / 5'}}</template></el-table-column>
-          <el-table-column label="评论净增" prop="metrics.delta" sortable="custom" width="110"><template #default="{row}">{{row.metrics.delta??'—'}}</template></el-table-column>
-          <el-table-column label="每周评论" prop="metrics.weekly" sortable="custom" width="110"><template #default="{row}">{{row.metrics.weekly??'—'}}</template></el-table-column>
-          <el-table-column label="评分变化" prop="metrics.gain" sortable="custom" width="110"><template #default="{row}">{{row.metrics.gain??'—'}}</template></el-table-column>
+          <el-table-column label="近 7 天有效" prop="metrics.days" sortable="custom" width="120"><template #default="{row}">{{row.metrics.days}} 天</template></el-table-column>
+          <el-table-column label="观察天数" prop="metrics.span" sortable="custom" width="106"><template #default="{row}">{{row.metrics.span||'—'}}</template></el-table-column>
+          <el-table-column label="7 天新增" prop="metrics.recent_delta" sortable="custom" width="108"><template #default="{row}">{{row.metrics.recent_delta??'—'}}</template></el-table-column>
+          <el-table-column label="日均新增" prop="metrics.daily" sortable="custom" width="118"><template #default="{row}">{{row.metrics.daily??'—'}} {{row.metrics.trend&&row.metrics.trend!=='平稳'?row.metrics.trend:''}}</template></el-table-column>
           <el-table-column label="价格波动" prop="metrics.swing" sortable="custom" width="110"><template #default="{row}">{{row.metrics.swing==null?'—':row.metrics.swing+'%'}}</template></el-table-column>
           <el-table-column label="采集时间" prop="started" sortable="custom" width="114"><template #default="{row}">{{row.started?.replace('T',' ').slice(0,16)??'—'}}</template></el-table-column>
-          <el-table-column label="动销判断" min-width="160"><template #default="{row}">{{row.admitted?'已于 '+row.admitted+' 入库':row.metrics.approved?'动销达标，详见云仓匹配':row.metrics.reason}}</template></el-table-column>
+          <el-table-column label="动销判断" min-width="160"><template #default="{row}">{{row.admitted?'已于 '+row.admitted+' 入库':row.metrics.stage+(row.metrics.approved?'，详见云仓匹配':'：'+row.metrics.reason)}}</template></el-table-column>
           <el-table-column width="100"><template #default="{row}"><el-button link v-if="!row.admitted" :disabled="busy" @click="act('/watch/member/'+row.id+'?selected=false',{},'put')">移出监测</el-button></template></el-table-column>
         </el-table>
         <el-pagination v-if="watchRows.length>20" v-model:current-page="watchPage" :page-size="20" :total="watchRows.length" layout="total,prev,pager,next"/>
@@ -439,6 +447,7 @@ input{padding:6px;border:1px solid #ccd7e4;border-radius:6px}
 .product a{color:#164887;text-decoration:none;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .product a:hover{text-decoration:underline}
 small{display:block}
+.ideas{display:flex;flex-wrap:wrap;gap:8px;max-height:150px;overflow:auto}.ideas .el-button{margin:0}
 .el-pagination{margin-top:16px}
 @media(max-width:1050px){.summary{grid-template-columns:repeat(2,1fr)}}
 </style>

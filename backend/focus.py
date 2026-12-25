@@ -38,12 +38,12 @@ class Rules(BaseModel):
     gaps: int = Field(2, ge=0, le=7)
     growth: int = Field(2, ge=0, le=100000)
     swing: float = Field(15, ge=0, le=500)
-    rating_gain: float = Field(0.1, ge=0, le=5)
+    rating_gain: float = Field(0, ge=0, le=5)
     max_similar: int = Field(5, ge=0, le=500)
     band: int = Field(25, ge=5, le=100)
     similarity: int = Field(65, ge=20, le=100)
     min_peers: int = Field(12, ge=3, le=500)
-    detail_limit: int = Field(leaders.DETAIL_LIMIT, ge=0, le=200)
+    detail_limit: int = Field(200, ge=0, le=200)
     enabled: bool = False
     at: str = Field('09:00', pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
 
@@ -311,37 +311,99 @@ def collect_hot(db,row,cp,items,store,session,tab):
     return True
 
 
+def first_reviews(db,before):
+    """First recorded review count per product, to spot young listings that are growing."""
+    first = {}
+    for pid,stamp,item in c.observations(db,CATEGORY):
+        if stamp.date()<before and item.get('reviews') is not None: first.setdefault(pid,item['reviews'])
+    return first
+
+
+def attempted(db,today):
+    """Products whose detail page was already opened, or tried, today."""
+    tried = set()
+    for raw in db.scalars(select(c.Capture.checkpoint).where(c.Capture.checkpoint.contains('"focus": true'))
+                          .order_by(c.Capture.id.desc()).limit(40)):
+        cp = json.loads(raw)
+        if cp.get('day')==today: tried |= set(cp.get('failed',[]))
+    return tried
+
+
+def plan_details(db,cp):
+    """Queue today's detail pages by priority, within the site's adaptive allowance."""
+    from backend.hd_selection import product, rules as stored
+    from backend import funnel, pacing
+    plan = get_plan(db)
+    rules = stored(plan)
+    members = json.loads(plan.members)
+    latest,history = catalog(db)
+    today = date.today()
+    pool = {p:product(p,x) for p,x in latest.items()}
+    market = funnel.market_for(list(pool.values()),'hd')
+    tried = attempted(db,cp['day'])
+    entries,measured = [],0
+    for pid in members:
+        if pid not in pool: continue
+        days = history.get(pid,{})
+        if today in days:
+            measured += 1
+            continue
+        if pid in tried: continue
+        state = None
+        if market.stock:
+            result = market.evaluate(pool[pid],rules,days[max(days)] if days else pool[pid])
+            state = result['state']
+            funnel.remember('hd',CATEGORY,pool[pid],result)
+        entries.append(dict(id=pid,manual=members[pid]=='手动',state=state,days=set(days)))
+    ids,waiting,idle = funnel.schedule(entries,today,pacing.status('hd',rules.detail_limit)['left'])
+    cp.update(pending=ids,size=len(ids),skipped=waiting,idle=idle,measured=measured,
+              missing=[p for p in members if p not in pool])
+
+
 def admit_hot(db,cp,items):
-    """Add new leaders, then queue details only for members missing from today's pages."""
-    from backend.hd_selection import settings, Pick
+    """Add new leaders that have a workable GIGA source, then queue details for the rest of the pool."""
+    from backend.hd_selection import settings, Pick, product, rules as stored
+    from backend import funnel
     with guard:
         plan = get_plan(db)
         db.refresh(plan)
-        rules = Rules.model_validate_json(plan.rules)
+        rules = stored(plan)
+        capacity = Rules.model_validate_json(plan.rules).capacity
         members = json.loads(plan.members)
-        latest,history = catalog(db)
+        latest,_ = catalog(db)
         skip = set(members)|set(json.loads(plan.excluded))|set(db.scalars(select(Pick.pid)))
         known = [latest[p] for p in skip if p in latest]
         found_all = [x for x in items.values() if x.get('source_category')==HOT]
         found = [x for x in found_all if str(x['product_id']) not in skip]
-        new = leaders.candidates(found,known,rules.rating,rules.reviews,
-                                  lambda x:valid(x) and link_ok(x))[:max(0,rules.capacity-len(members))]
+        ok = lambda x:valid(x) and link_ok(x)
+        new = leaders.candidates(found,known,rules.rating,rules.reviews,ok)
+        young = leaders.rising(found,known+new,first_reviews(db,date.today()),rules,ok)
+        kinds = {str(x['product_id']):'新品' for x in young}
+        market = funnel.market_for([product(p,x) for p,x in latest.items()],'hd')
+        shaped = [product(str(x['product_id']),dict(x,captured_at=x.get('captured_at',''))) for x in new+young]
+        ready,rest = funnel.gate(shaped,market,rules,'hd',CATEGORY)
+        ready = ready[:max(0,capacity-len(members))]
         cfg = settings(db)
         joined = json.loads(cfg.joined)
-        for item in new:
-            pid = str(item['product_id'])
-            members[pid] = '热款'
-            joined[pid] = str(date.today())
+        for item in ready:
+            members[item['id']] = kinds.get(item['id'],'热款')
+            joined[item['id']] = str(date.today())
         plan.members = json.dumps(members,ensure_ascii=False)
         cfg.joined = json.dumps(joined)
-        absent = [p for p in members if p in latest and date.today() not in history.get(p,{})]
-        # 手动加入的优先补查，其余按最久未更新排序
-        absent.sort(key=lambda p:(members[p]!='手动',max(history.get(p) or [date.min])))
-        limit = rules.detail_limit
+        db.flush()
         previous = last_hot_count(db,cp['day'])
-        cp.update(count=len(found_all),shrunk=leaders.shrunk(len(found_all),previous),added=len(new),
-                  skipped=max(0,len(absent)-limit),pending=absent[:limit],size=min(len(absent),limit))
+        cp.update(count=len(found_all),shrunk=leaders.shrunk(len(found_all),previous),added=len(ready),nosource=len(rest))
+        plan_details(db,cp)
         db.commit()
+
+
+def late_members(db,plan,now):
+    """Products added after today's run. Without this they stay unmeasured until tomorrow."""
+    if getattr(late_members,'checked',0)>time.monotonic()-600: return False
+    late_members.checked = time.monotonic()
+    cp = dict(day=str(now.date()))
+    plan_details(db,cp)
+    return bool(cp['pending'])
 
 
 def tick():
@@ -352,13 +414,15 @@ def tick():
         rules = Rules.model_validate_json(plan.rules)
         now = datetime.now()
         today = str(now.date())
-        if not plan.queued and not (rules.enabled and plan.last_day!=today and now.strftime('%H:%M')>=rules.at): return
+        due = rules.enabled and now.strftime('%H:%M')>=rules.at
+        late = due and plan.last_day==today and not plan.queued and late_members(db,plan,now)
+        if not plan.queued and not (due and (plan.last_day!=today or late)): return
         if cooling('hd'): return
         if not c.lock.acquire(blocking=False): return
         started = False
         try:
             db.refresh(plan)
-            if not plan.queued and plan.last_day==today: return
+            if not plan.queued and plan.last_day==today and not late: return
             latest,history = catalog(db)
             ids = [pid for pid in json.loads(plan.members) if pid in latest and
                    not history.get(pid,{}).get(now.date(),{}).get('rating')]
@@ -366,7 +430,7 @@ def tick():
             plan.queued = False
             plan.last_day = today
             if not ids and not hot:
-                plan.message='今日无待采商品'
+                plan.message=f'今日已全部采齐 · {len(json.loads(plan.members))} 款'
                 db.commit()
                 return
             cp = dict(provider='chrome',category='bathroom-vanities',focus=True,hot=hot,plan_pending=True,day=today,pending=ids,url=c.HOME,failed=[],size=len(ids))
@@ -451,7 +515,9 @@ def collect(db,row,cp,items,store,session,tab):
     row.status='不完整' if cp['failed'] or cp.get('hot_failed') else '完成'
     if 'added' in cp:
         row.error=(f"热款榜单 {len(cp.get('hot_done',[]))} 页 · 读取失败 {len(cp.get('hot_failed',[]))} 页 · 新入围 {cp['added']} 款"
-                   f" · 详情补查 {cp['size']} 款 · 缺测 {len(cp['failed'])+cp['skipped']} 款")
+                   f" · 无货源或无利润 {cp['nosource']} 款 · 详情补查 {cp['size']} 款 · 缺测 {len(cp['failed'])+cp['skipped']} 款")
+        if cp['skipped']: row.error+=f" · 其中 {cp['skipped']} 款超出今日额度"
+        if cp['idle']: row.error+=f" · {cp['idle']} 款无货源，不占额度"
         if cp.get('shrunk'): row.error+=' · 商品数比上次少三成以上，数据可能不完整'
     if cp['failed']: row.error+=' · 可重新排队补采'
     db.commit()
