@@ -2,6 +2,8 @@
 import re
 from urllib.parse import urlsplit
 
+from backend.market_scope import DEFAULT, category
+
 YOUNG = 50  # 评论少于此数按新品看待，不与老品比总量
 HOUSE_BRANDS = {
     'glacier bay','home decorators collection','hampton bay','stylewell','husky','hdx','everbilt','lifeproof',
@@ -72,7 +74,7 @@ def candidates(found,known,min_rating,min_reviews,valid):
     chosen = []
     for item in sorted(found,key=lambda p:(-(p.get('pace') or 0),-(p.get('reviews') or 0))):
         if not valid(item) or item['rating']<min_rating or item['reviews']<min_reviews: continue
-        if is_house(item) or BUNDLE.search(title_of(item)): continue
+        if is_house(item) or category()==DEFAULT and BUNDLE.search(title_of(item)): continue
         if any(same_family(item,other) for other in known+chosen): continue
         chosen.append(item)
     return chosen

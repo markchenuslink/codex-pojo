@@ -1,6 +1,6 @@
 # 热款监控
 
-目标是找出类目里正在热卖、又能在 GIGA 找到相近货源的款式。目前支持 Home Depot 和 Lowe’s 的 Bathroom Vanities。
+目标是找出类目里正在热卖、又能在 GIGA 找到相近货源的款式。支持 Home Depot 和 Lowe’s。Bathroom Vanities 默认开启，其他类目在「类目机会」按需开启，见[手册](agent-playbook.md#扩展类目)。
 
 ## 每天做什么
 

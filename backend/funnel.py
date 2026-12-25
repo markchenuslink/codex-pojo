@@ -18,13 +18,22 @@ def gate(items,market,rules,platform,category):
     return keep,rest
 
 
+OFFER = ('sku','name','image_url','cost','stock','seller','score','profit','viable','needs_check','unknown','matches','differences','verdict')
+
+
+def slim(result):
+    best = result['offers'][0] if result['offers'] else None
+    return best and {k:best.get(k) for k in OFFER}
+
+
 def remember(platform,category,item,result):
     with store.connect() as db:
         db.execute("""INSERT INTO leads(platform,category,pid,state,body,day) VALUES(?,?,?,?,?,?)
             ON CONFLICT(platform,category,pid) DO UPDATE SET state=excluded.state,body=excluded.body,day=excluded.day,
             note=CASE WHEN leads.state=excluded.state THEN leads.note ELSE '' END""",
             (platform,category,item['id'],result['state'],
-             json.dumps({k:item.get(k) for k in ('id','title','url','image','price','rating','reviews','brand')},ensure_ascii=False),
+             json.dumps(dict({k:item.get(k) for k in ('id','title','url','image','price','rating','reviews','brand')},
+                             label=result.get('label'),why=result.get('why'),pressure=result['pressure'],offer=slim(result)),ensure_ascii=False),
              str(date.today())))
 
 

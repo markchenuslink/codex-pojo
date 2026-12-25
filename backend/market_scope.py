@@ -42,6 +42,9 @@ class Scope:
     def validate(self,url):
         if not url: return
         parts=urlsplit(url)
+        if not self.hd and parts.scheme=='https' and parts.netloc=='www.lowes.com' and parts.path=='/search' and not parts.fragment:
+            query=parse_qs(parts.query)
+            if set(query)=={'searchTerm'} and len(query['searchTerm'])==1: return
         pattern=r'/(?:b|s)/[a-zA-Z0-9%_./+~-]+' if self.hd else r'/pl/[a-zA-Z0-9%_./+~-]+/[0-9-]+'
         if (parts.scheme!='https' or parts.netloc!=urlsplit(self.search).netloc or parts.query or parts.fragment
                 or '..' in parts.path or not re.fullmatch(pattern,parts.path)):
@@ -92,6 +95,17 @@ def dependency(platform):
         finally:
             current.reset(token)
     return use_scope
+
+
+def in_use(path):
+    """Opening a category page creates its file. Only those with data, entries or members count as active."""
+    try:
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+            return any(db.execute(q).fetchone() for q in ('SELECT 1 FROM entries WHERE enabled=1 LIMIT 1','SELECT 1 FROM observations LIMIT 1','SELECT 1 FROM watchlist LIMIT 1'))
+    except sqlite3.Error: return False
+
+
+def count(platform): return sum(in_use(p) for p in (ROOT/'market_categories').glob(platform+'-*.db'))
 
 
 def scheduled(platform):

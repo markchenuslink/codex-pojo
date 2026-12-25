@@ -180,7 +180,7 @@ async function refresh(force=false){
     }
     if(custom && data.category!==props.category)throw Error('类目数据不一致')
     status.value=data
-    if(['云仓匹配','选品库'].includes(props.view)){
+    if(props.view==='云仓匹配'){
       const response=await api.get('/selection')
       if(current!==version)return
       supply.value=response.data
@@ -382,8 +382,8 @@ onUnmounted(()=>window.clearInterval(timer))
         <el-pagination v-if="watchRows.length>20" v-model:current-page="watchPage" :page-size="20" :total="watchRows.length" layout="total,prev,pager,next"/>
       </template>
     </section>
-    <template v-else-if="view==='云仓匹配'||view==='选品库'">
-      <LowesSupply v-if="supply" :key="view" :data="supply" :platform="platform" :category="category" :library="view==='选品库'"/>
+    <template v-else-if="view==='云仓匹配'">
+      <LowesSupply v-if="supply" :key="view" :data="supply" :platform="platform" :category="category"/>
     </template>
     <section v-else-if="!collecting || job" class="box">
       <div class="tools">

@@ -60,7 +60,7 @@ class Source:
                 latest,_ = focus.catalog(db)
                 self.listings = [hd.product(p,x) for p,x in latest.items()]
                 self.rules = hd.rules(focus.get_plan(db))
-                self.items = [r for r in hd.report(db)['items'] if not r['admitted']]
+                rows = hd.report(db)['items']
                 self.first = focus.first_reviews(db,date.today())
                 self.picks = db.query(hd.Pick).count()
         else:
@@ -68,11 +68,13 @@ class Source:
                 self.listings = selection.catalog(db)
                 info = watch.report(db)
                 self.rules = watch.Rules(**info['rules'])
-                self.items = [r for r in info['items'] if not r['admitted']]
+                rows = info['items']
                 self.first = {r[0]:json.loads(r[1]).get('reviews') for r in db.execute('SELECT pid,body,min(job) FROM observations GROUP BY pid')}
                 self.picks = db.execute('SELECT count(*) FROM giga_picks').fetchone()[0]
         self.market = funnel.market_for(self.listings,self.platform)
-        for row in self.items:
+        self.items = [r for r in rows if not r['admitted']]
+        self.admitted = [r for r in rows if r['admitted']]
+        for row in rows:
             row['market'] = self.market.evaluate(row,self.rules,row['samples'][0] if row['samples'] else row)
         return self
 
@@ -92,7 +94,7 @@ def sources():
                 name = db.execute('SELECT name FROM source').fetchone()[0]
                 db.execute('SELECT 1 FROM watch_config').fetchone()
         except (sqlite3.Error,TypeError): continue
-        if scope.Scope(platform,name).path==path: found.append(Source(platform,name))
+        if scope.Scope(platform,name).path==path and scope.in_use(path): found.append(Source(platform,name))
     return found
 
 
@@ -284,8 +286,9 @@ def collect():
 
 
 def has_members(source):
+    """Something to read today: monitored products, or search entries that bring in new ones."""
     with source.scoped(),lowes.database() as db:
-        return bool(db.execute('SELECT 1 FROM watchlist WHERE approved IS NULL LIMIT 1').fetchone())
+        return bool(lowes.splits(db) or db.execute('SELECT 1 FROM watchlist WHERE approved IS NULL LIMIT 1').fetchone())
 
 
 def match():

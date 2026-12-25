@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime,timedelta
 from backend.collection_limits import Duration, ScheduleLimits, reviewed
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, unquote
 
 from fastapi import FastAPI, HTTPException, APIRouter, Depends
 from backend import market_scope as scope
@@ -72,7 +72,11 @@ def suggest(db,urls):
         if url!=source(db): db.execute('INSERT OR IGNORE INTO entries VALUES(?,0)',(url,))
 
 
-def split_label(url): return urlsplit(url).path.split('/')[-2].replace('-',' ')[:60]
+def split_label(url):
+    parts=urlsplit(url)
+    if parts.path=='/search': return parse_qs(parts.query)['searchTerm'][0][:60]
+    if parts.path.startswith('/s/'): return unquote(parts.path[3:])[:60]
+    return parts.path.split('/')[-2].replace('-',' ')[:60]
 
 
 @contextmanager

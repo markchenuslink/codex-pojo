@@ -8,6 +8,7 @@ COLORS = {
     'gray':r'gr[ae]y','blue':r'blue|navy','green':r'green|sage','beige':r'beige|taupe|almond|khaki',
     'red':r'red|burgundy|pink',
 }
+COLOR_NAMES = dict(oak='浅木色',walnut='深木色',black='黑色',white='白色',gray='灰色',blue='蓝色',green='绿色',beige='米色',red='红色')
 TONE = re.compile('|'.join(rf'(?P<{k}>\b(?:{v})\b)' for k,v in COLORS.items()),re.I)
 # 台面、盆、五金的颜色不是柜色
 PART = r'(?:cultured|engineered|carrara|sintered|ceramic|porcelain|quartz|marble|granite|stone|resin|acrylic|solid surface|integrated|undermount|vessel|rectangular|round|oval|glossy|matte|pure|metal|zinc|alloy)'
@@ -86,6 +87,33 @@ def light_of(text):
     return None
 
 
+# 决定外观的款式词。规格相同时，款式词越接近越先看图
+LOOKS = {k:re.compile(rf'\b(?:{p})\b') for k,p in dict(fluted=r'fluted|reeded|ribbed|slat(?:ted)?',shaker=r'shaker',barn=r'barn|sliding',shutter=r'shutter|louver(?:ed)?',rattan=r'rattan|cane|woven',
+    arch=r'arch(?:ed)?|curved',farmhouse=r'farmhouse|rustic|vintage',modern=r'modern|contemporary|sleek',mid=r'mid[- ]century',vessel=r'vessel',undermount=r'undermount',shelf=r'open shel(?:f|ves)|shel(?:f|ves)',
+    legs=r'legs?|feet',gold=r'gold(?:en)?|brass').items()}
+
+
+def looks(text):
+    found = {k for k,p in LOOKS.items() if p.search(text)}
+    return frozenset(found|{m[1]+m[2][:4] for m in re.finditer(r'\b(\d|one|two|three|four|six)[ -](?:\w+[ -]){0,2}(doors?|drawers?)\b',text)})
+
+
+def alike(a,b):
+    x,y = a.get('looks') or (),b.get('looks') or ()
+    return len(x&y)/len(x|y) if x and y else 0
+
+
+def blockers(a,b):
+    """Which stated facts stop this source from matching, as (label, wanted, offered)."""
+    out = []
+    if a['width'] and b['width'] and abs(a['width']-b['width'])>1: out.append(('宽度',f"{a['width']:g} 英寸",f"{b['width']:g} 英寸"))
+    x,y = a['attrs'],b['attrs']
+    return out+[(LABELS[k],NAMES.get(x[k],x[k]),NAMES.get(y[k],y[k])) for k in HARD if k in x and k in y and x[k]!=y[k]]
+
+
+NAMES = dict(single='单盆',double='双盆',wall='壁挂',floor='落地',yes='带台面',no='不带台面',**COLOR_NAMES)
+
+
 def compare(a,b,hard=HARD):
     if not a['width'] or not b['width'] or abs(a['width']-b['width'])>1: return None
     x,y = a['attrs'],b['attrs']
@@ -94,8 +122,8 @@ def compare(a,b,hard=HARD):
     conflicts = [k for k in WEIGHT if k in x and k in y and x[k]!=y[k]]
     score = (40 if a['width']==b['width'] else 35)+sum(WEIGHT.get(k,0) for k in common)-10*len(conflicts)
     if x.get('mirror')==y.get('mirror')=='不含': score += WEIGHT['mirror']
-    return dict(score=max(0,min(100,score)),matches=[LABELS[k]+' '+x[k] for k in common],
-                differences=[LABELS[k]+' '+x[k]+' → '+y[k] for k in conflicts],
+    return dict(score=max(0,min(100,score)),matches=[LABELS[k]+' '+NAMES.get(x[k],x[k]) for k in common],
+                differences=[LABELS[k]+' '+NAMES.get(x[k],x[k])+' → '+NAMES.get(y[k],y[k]) for k in conflicts],
                 unknown=[LABELS[k] for k in ('color','material','sink') if k not in x or k not in y]
                         # 不写安装方式的多为落地款，只有另一方写明壁挂时才存疑
                         +([LABELS['mount']] if (x.get('mount'),y.get('mount')) in (('wall',None),(None,'wall')) else []))

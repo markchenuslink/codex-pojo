@@ -1,6 +1,7 @@
 """Independent daily detail observations for Lowe's. No listing quota writes."""
 import base64
 import json
+from urllib.parse import parse_qs, urlsplit
 import math
 import sqlite3
 from backend import market_scope as scope
@@ -14,6 +15,9 @@ from datetime import date, datetime, timedelta
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator
 from backend import funnel, pacing
+
+
+PAGES_A_DAY = 3      # 每个自选类目每天读几个搜索入口，轮流进行
 
 
 DETAIL = base64.b64encode(b"""(() => {
@@ -203,6 +207,33 @@ def tick(database,guard):
         raise
 
 
+def category_pages(database,day):
+    """Entries of one category, least recently read first. A few pages a day per category keeps the site load low."""
+    from backend import lowes
+    with database() as db:
+        urls=lowes.splits(db)
+        if urls and lowes.source(db)!=scope.current.get().search: urls=[lowes.source(db),*urls]
+        last={r[0]:r[1] for r in db.execute('SELECT url,max(day) FROM hot_reads GROUP BY url')}
+    read=[u for u in urls if last.get(u)==str(day)]
+    rest=sorted((u for u in urls if u not in read),key=lambda u:last.get(u,''))
+    return read+rest[:max(0,PAGES_A_DAY-len(read))]
+
+
+def read_page(reader,url):
+    """One popularity-ordered page as product rows, checked against the address that was asked for."""
+    if not scope.hd():
+        result=reader.lowes(url,'',lambda:False)
+        same=(result.get('term')==parse_qs(urlsplit(url).query)['searchTerm'][0] if urlsplit(url).path=='/search' else
+              filters(result.get('root'))==filters(url))
+        if not same or result.get('offset')!=0: raise ValueError('热款榜单页面不符')
+        return result['rows']
+    from backend import hd_selection
+    result=reader.hd(url)
+    if not isinstance(result,dict) or not result.get('items'): raise ValueError('商品列表为空')
+    stamp=datetime.now().isoformat(timespec='seconds')
+    return [hd_selection.product(str(x['product_id']),dict(x,captured_at=stamp)) for x in result['items'] if x.get('product_id')]
+
+
 def hot_pages():
     """第三方卖家（筛选码 56）+ Most Popular，再按 GIGA 货源最多的宽度切分。"""
     from backend.lowes import CATEGORY,WIDTHS
@@ -217,7 +248,7 @@ def filters(url):
 
 def read_hot(database,reader,day):
     """Read today's remaining leader pages, sample members on them and admit new leaders."""
-    pages=hot_pages()
+    pages=category_pages(database,day) if scope.current.get() else hot_pages()
     found,failed={},[]
     with database() as db:
         done={r[0] for r in db.execute('SELECT url FROM hot_reads WHERE day=?',(str(day),))}
@@ -228,16 +259,15 @@ def read_hot(database,reader,day):
                 if db.execute('SELECT running FROM watch_config').fetchone()[0]!=1: break
                 db.execute('UPDATE watch_config SET message=?',(f'热款榜单 {i+1}/{len(pages)}',))
             try:
-                result=reader.lowes(url,'',lambda:False)
-                if filters(result.get('root'))!=filters(url) or result.get('offset')!=0: raise ValueError('热款榜单页面不符')
+                rows=read_page(reader,url)
             except AccessBlocked: raise
             except ValueError as exc:
                 failed.append(f'第 {i+1} 页 {str(exc)[:70]}')
                 continue
-            for row in result['rows']:
+            for row in rows:
                 if reviewed(row): found[row['id']]=dict(row,pace=leaders.monthly_reviews(row,datetime.now().timestamp()))
             with database() as db:
-                db.execute('INSERT OR REPLACE INTO hot_reads VALUES(?,?,?)',(str(day),url,len(result['rows'])))
+                db.execute('INSERT OR REPLACE INTO hot_reads VALUES(?,?,?)',(str(day),url,len(rows)))
     finally:
         # Pages already read stay useful even when a later page is denied.
         added=store_hot(database,found,day) if found else 0
@@ -267,7 +297,10 @@ def plan_details(db,rows,day):
             funnel.remember(platform,scope.category(),item,result)
         todo[r['pid']]=item
         entries.append(dict(id=r['pid'],manual=False,state=state,days={date.fromisoformat(d) for d in samples}))
-    ids,waiting,idle=funnel.schedule(entries,day,pacing.status(platform,rules.detail_limit)['left'])
+    allowance=pacing.status(platform,rules.detail_limit)
+    # 自选类目平分额度，避免排在前面的类目用光
+    share=max(5,allowance['quota']//max(1,scope.count(platform))) if scope.current.get() else allowance['left']
+    ids,waiting,idle=funnel.schedule(entries,day,min(allowance['left'],share))
     return [todo[i] for i in ids],waiting,idle
 
 
@@ -300,8 +333,7 @@ def run(database,guard):
     done=miss=0
     message='监测结束'
     try:
-        hot=not scope.current.get()
-        if hot:
+        if not scope.current.get() or category_pages(database,day):
             added,failed=read_hot(database,reader,day)
             message=f'热款新入围 {added} 款'+(f' · 榜单读取失败 {len(failed)} 页（{failed[0]}）' if failed else '')
         with database() as db:
