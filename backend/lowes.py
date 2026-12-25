@@ -58,6 +58,23 @@ def source(db):
     return db.execute('SELECT url FROM source WHERE id=1').fetchone()[0] or active.search
 
 
+def splits(db,enabled=1):
+    """Extra entries by brand or price band. enabled=0 lists filters seen on the page but not chosen yet."""
+    if not scope.current.get(): return []
+    return [r[0] for r in db.execute('SELECT url FROM entries WHERE enabled=? ORDER BY rowid',(enabled,))]
+
+
+def suggest(db,urls):
+    active=scope.current.get()
+    for url in list(dict.fromkeys(urls or []))[:60]:
+        try: active.validate(url)
+        except HTTPException: continue
+        if url!=source(db): db.execute('INSERT OR IGNORE INTO entries VALUES(?,0)',(url,))
+
+
+def split_label(url): return urlsplit(url).path.split('/')[-2].replace('-',' ')[:60]
+
+
 @contextmanager
 def database():
     active=scope.current.get()
@@ -111,6 +128,7 @@ def init():
         if 'plan_day' not in fields:
             db.execute("ALTER TABLE jobs ADD COLUMN plan_day TEXT DEFAULT ''")
         watch.init(db)
+        db.execute('CREATE TABLE IF NOT EXISTS entries(url TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1)')
         db.execute("UPDATE jobs SET state='已暂停' WHERE state='暂停中'")
         db.execute("UPDATE jobs SET state='待续采',message='等待从断点恢复' WHERE state='采集中'")
         db.execute("UPDATE jobs SET state='中断',message='累计任务已跨日' WHERE state='待续采' AND daily=1 AND substr(started,1,10)<>?",(str(datetime.now().date()),))
@@ -230,7 +248,8 @@ def collect(job, quantity, daily=False, attempt=0):
             target = None
         only_new=bool(task['only_new'])
         roots=ROOTS if only_new or task['next_round'] else ROOTS[:1]
-        if scope.current.get(): roots=[(scope.category(),root_url)]
+        if scope.current.get():
+            with database() as db: roots=[(scope.category(),root_url)]+[(split_label(u),u) for u in splits(db)]
         if scope.hd() and not native:
             from backend import competitors
             from types import SimpleNamespace
@@ -291,10 +310,12 @@ def collect(job, quantity, daily=False, attempt=0):
                 next_branch,next_page=branch+1,1
                 stale=0
             exhausted=next_branch>=len(roots)
+            if result.get('filters') and page==1 and branch==0:
+                with database() as db: suggest(db,result['filters'])
             progress=f'{label} · 第 {page} 页 · 识别 {len(rows)} 件 · 跳过 {len(rows)-len(batch)} 件 · 新增 {len(batch)} 件'
             if not scope.hd(): progress+=' · Most Popular 已确认'
             if result.get('filled'): progress+=f" · 清单补齐 {result['filled']} 件"
-            cursor=link
+            cursor=link if next_branch==branch or not scope.hd() else None
             if scope.hd() and only_new and len(unique)>len(batch):
                 # A target reached mid-page must not discard the remaining unseen IDs.
                 next_page=page
@@ -505,7 +526,7 @@ def pick(pid:str, selected:bool):
 @routes.get('/status')
 def status():
     with database() as db:
-        return dict(hd_provider="chrome",cooldown=cooling('hd' if scope.hd() else 'lowes'),collection_limits=True,category=scope.category(),entry=source(db),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
+        return dict(hd_provider="chrome",cooldown=cooling('hd' if scope.hd() else 'lowes'),collection_limits=True,category=scope.category(),entry=source(db),splits=splits(db),split_ideas=splits(db,0),plan=dict(db.execute('SELECT * FROM plan').fetchone()),
                     watch=dict(db.execute('SELECT running,queued,message FROM watch_config').fetchone()),
                     watching=[r[0] for r in db.execute('SELECT pid FROM watchlist')],
                     today=len(today_ids(db,str(datetime.now().date()))),
@@ -527,7 +548,7 @@ def selection_report():
     with database() as db:
         focus=watch.report(db)
         rules=watch.Rules(**focus['rules'])
-        market=selection.Market(selection.catalog(db),stock)
+        market=selection.Market(selection.catalog(db),stock,selection.platform_key())
         for item in focus['items']:
             sample=item['samples'][0] if item['samples'] else item
             item['market']=market.evaluate(item,rules,sample)
@@ -562,15 +583,15 @@ def fill(limit:int=100):
     with database() as db:
         rules=watch.Rules.model_validate_json(db.execute('SELECT rules FROM watch_config').fetchone()[0])
         current={r[0] for r in db.execute('SELECT pid FROM watchlist')}
-        added=0
         def rank(p):
             return (p['reviews']>=rules.reviews and p['rating']>=rules.rating,
                     p['reviews']>=rules.reviews,p['rating'],p['reviews'])
-        for p in sorted(candidates,key=rank,reverse=True):
-            if p['id'] not in current:
-                watch.add(db,p['id'])
-                added+=1
-                if added==limit: break
+        ranked=sorted((p for p in candidates if p['id'] not in current),key=rank,reverse=True)
+        platform=watch.selection.platform_key()
+        market=watch.funnel.market_for(watch.selection.catalog(db),platform)
+        chosen=watch.funnel.first_ready(ranked,market,rules,platform,scope.category(),limit)
+        for p in chosen: watch.add(db,p['id'])
+        added=len(chosen)
         return {'added':added}
 
 
@@ -610,6 +631,7 @@ def items(job:int=0):
 
 class Entry(BaseModel):
     url: str = Field('',max_length=1500)
+    splits: list[str] | None = Field(None,max_length=60)
 
 
 @routes.put('/entry')
@@ -619,12 +641,18 @@ def save_entry(req:Entry):
     url=req.url.strip()
     if url==active.search: url=''
     active.validate(url)
+    extra=None if req.splits is None else list(dict.fromkeys(u.strip() for u in req.splits if u.strip()))
+    for u in extra or []: active.validate(u)
     with database() as db:
         if db.execute("SELECT 1 FROM jobs WHERE state IN ('采集中','暂停中','待续采','等待补采')").fetchone():
             raise HTTPException(409,'请先等待当前采集结束')
         if (url or active.search)!=source(db):
             db.execute("UPDATE jobs SET state='入口已变更' WHERE state IN ('已暂停','中断','不完整')")
             db.execute('UPDATE source SET url=? WHERE id=1',(url,))
+        if extra is not None and extra!=splits(db):
+            db.execute("UPDATE jobs SET state='入口已变更' WHERE state IN ('已暂停','中断','不完整')")
+            db.execute('UPDATE entries SET enabled=0')
+            for u in extra: db.execute('INSERT OR REPLACE INTO entries VALUES(?,1)',(u,))
 
 
 app.include_router(routes)

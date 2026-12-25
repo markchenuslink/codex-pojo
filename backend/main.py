@@ -79,6 +79,8 @@ async def lifespan(app):
  from backend import competitors
  store_cleanup.start()
  stop=competitors.start_scheduler()
+ from backend import agent
+ agent.start(stop)
  try:
   yield
  finally:
@@ -338,6 +340,8 @@ app.include_router(competitors_router)
 from backend.hd_selection import router as hd_router
 app.include_router(hd_router)
 from backend import lowes, market_scope
+from backend.agent import router as agent_router
+app.include_router(agent_router)
 app.include_router(lowes.routes,prefix='/api/hd/categories',dependencies=[Depends(market_scope.dependency('hd'))])
 
 @app.get('/api/bathroom-vanities/attributes')

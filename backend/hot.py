@@ -2,7 +2,7 @@
 import re
 from urllib.parse import urlsplit
 
-DETAIL_LIMIT = 6  # 掉出榜单的监测商品，每天最多补查几个详情页
+YOUNG = 50  # 评论少于此数按新品看待，不与老品比总量
 HOUSE_BRANDS = {
     'glacier bay','home decorators collection','hampton bay','stylewell','husky','hdx','everbilt','lifeproof',
     'allen + roth','allen and roth','allen roth','style selections','project source','origin 21','kobalt',
@@ -76,6 +76,20 @@ def candidates(found,known,min_rating,min_reviews,valid):
         if any(same_family(item,other) for other in known+chosen): continue
         chosen.append(item)
     return chosen
+
+
+def rising(found,known,earlier,rules,valid):
+    """Young listings with few reviews that are clearly growing. Best-seller order alone favours old products."""
+    ranked = []
+    for item in found:
+        if not valid(item) or item['rating']<rules.rating or not rules.new_reviews<=item['reviews']<YOUNG: continue
+        before = earlier.get(pid_of(item))
+        gained = item['reviews']-before if before is not None else 0
+        pace = item.get('pace') or 0
+        if gained<2 and pace<2: continue
+        ranked.append((gained/max(1,before or item['reviews']),pace,item))
+    ranked.sort(key=lambda x:(-x[0],-x[1],pid_of(x[2])))
+    return candidates([x[2] for x in ranked],known,rules.rating,rules.new_reviews,valid)[:rules.new_slots]
 
 
 def shrunk(count,previous):

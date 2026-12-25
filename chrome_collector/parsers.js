@@ -12,12 +12,19 @@ async function hdList(){return (async () => {
    seen.add(m[1]);
    const text = card.innerText.trim(), rating = text.match(/\((\d(?:\.\d)?)\s*\/\s*([\d,]+)\)/);
    // Accept the first standalone currency line only, never a later list price.
-   const standard = card.querySelector('#standard-price')?.innerText.replace(/\s/g,'').match(/\$([\d,]+)\.(\d{2})/);
-   const price = standard || text.slice(text.indexOf('$')).match(/^\$[ \t\n\r]*([\d,]+)\s*\.\s*(\d{2})(?!\d)/);
-   const priceLine = text.split('$',1)[0].split('\n').pop().trim();
-   const validPrice = standard || !priceLine;
+   // The site renames its price element often. Find it by content: the first element holding exactly one current price.
+   const exact = [...card.querySelectorAll('span,div,p')].filter(e=>e.childElementCount<8 &&
+     /^\$[\d,]+\.\d{2}$/.test((e.innerText||'').replace(/\s/g,'')) && !e.closest('s,del,strike') &&
+     !/line-through/.test(getComputedStyle(e).textDecorationLine||''))[0];
+   const amount = e => e?.innerText.replace(/\s/g,'').match(/\$([\d,]+)\.(\d{2})/);
+   const named = amount(card.querySelector('#standard-price')), found = amount(exact);
+   const price = text.slice(text.indexOf('$')).match(/^\$[ \t\n\r]*([\d,]+)\s*\.\s*(\d{2})(?!\d)/);
+   // "From $329" style ranges stay empty unless the named price element exists.
+   const single = !text.split('$',1)[0].split('\n').pop().trim();
+   const chosen = named || (single ? price || found : null);
+   const priceConflict = !!(single && price && found && price[1]+price[2]!==found[1]+found[2]);
    const title = card.querySelector('[data-testid="attribute-product-label"]')?.innerText.trim() || null;
-   items.push({priceFallback:!!(!standard && price && validPrice),product_id:m[1], url:u.origin+u.pathname, title, brand:card.querySelector('[data-testid="attribute-brandname-inline"]')?.innerText.trim()||null, model:text.match(/Model#\s*([^\n]+)/)?.[1]||null, price:price && validPrice ? Number((price[1]+'.'+price[2]).replace(/,/g,'')) : null, rating:rating ? Number(rating[1]) : null, reviews:rating ? Number(rating[2].replace(/,/g,'')) : null, sponsored:/\bSponsored\b/i.test(text), text:text.slice(0,3000), image_url:card.querySelector('[data-testid="product-image__wrapper"] img')?.src||null, position:Number(card.getAttribute('clickid')?.match(/ProductPod-_-([0-9]+)-_-/)?.[1])||items.length+1});
+   items.push({priceFallback:!!(chosen && !named && !found),priceConflict,product_id:m[1], url:u.origin+u.pathname, title, brand:card.querySelector('[data-testid="attribute-brandname-inline"]')?.innerText.trim()||null, model:text.match(/Model#\s*([^\n]+)/)?.[1]||null, price:chosen ? Number((chosen[1]+'.'+chosen[2]).replace(/,/g,'')) : null, rating:rating ? Number(rating[1]) : null, reviews:rating ? Number(rating[2].replace(/,/g,'')) : null, sponsored:/\bSponsored\b/i.test(text), text:text.slice(0,3000), image_url:card.querySelector('[data-testid="product-image__wrapper"] img')?.src||null, position:Number(card.getAttribute('clickid')?.match(/ProductPod-_-([0-9]+)-_-/)?.[1])||items.length+1});
  }
  const range = document.body.innerText.match(/Viewing\s+([\d,]+)\s*[-–—]\s*([\d,]+)\s+of\s+([\d,]+)/i);
  const next = document.querySelector('a[aria-label="Skip to Next Page"]');

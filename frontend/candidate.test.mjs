@@ -1,20 +1,22 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {candidate,compareCandidates} from './src/candidate.ts'
-const offer={cost:150,score:80,differences:[],stock:10}
-const item=(offers=[offer],days=2)=>candidate({price:200,samples:[],market:{offers,pressure:'竞争较低',similar:1},metrics:{days,delta:0,gain:0,approved:false}})
-test('优先核对不等于动销达标，监测不足继续观察',()=>{
+const offer={sku:'A',score:80,unknown:['柜色'],profit:{profit:70}}
+const item=(market={},metrics={},id='1')=>candidate({id,price:200,samples:[],
+  market:{offers:[offer],state:'可做',pressure:'竞争较低',similar:1,...market},metrics:{stage:'积累中',daily:1,...metrics}})
+test('分组只看后端状态和竞争结论',()=>{
  assert.equal(item().group,0)
- assert.equal(item(undefined,1).group,1)
- assert.equal(item([{...offer,score:79}]).group,1)
+ assert.equal(item({state:'待核图'}).group,1)
+ for(const state of ['无利润','库存不足','规格不足'])assert.equal(item({state}).group,2)
+ assert.equal(item({pressure:'竞争偏高'}).group,2)
+ assert.equal(item({state:'无货源',offers:[]}).group,3)
 })
-test('存在差异或非正价差时暂缓，无货源放在最后',()=>{
- for(const x of [{differences:['颜色']},{cost:200},{cost:null}])assert.equal(item([{...offer,...x}]).group,2)
- assert.equal(item([]).group,3)
- assert.ok(compareCandidates(item(),item([]))<0)
+test('增长已确认的排在前面，其次看日均评论和利润',()=>{
+ const sorted=[item({},{},'c'),item({},{daily:2},'b'),item({},{stage:'已确认',daily:.5},'a'),item({state:'无货源',offers:[]},{stage:'已确认'},'d')].sort(compareCandidates)
+ assert.deepEqual(sorted.map(x=>x.row.id),['a','b','c','d'])
 })
-test('高分但倒挂的货源不覆盖可比货源，保留原顺序',()=>{
- const offers=[{...offer,cost:210,score:100},offer]
- assert.equal(item(offers).spread,50)
- assert.equal(offers[0].cost,210)
+test('保留后端给出的货源顺序和利润',()=>{
+ const x=item({offers:[offer,{...offer,sku:'B',score:99,profit:{profit:500}}]})
+ assert.equal(x.best.sku,'A');assert.equal(x.profit,70)
+ assert.equal(item({offers:[]}).profit,null)
 })

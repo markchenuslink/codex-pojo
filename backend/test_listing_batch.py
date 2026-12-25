@@ -76,7 +76,7 @@ const document={title:'',body:{innerText:'Viewing 1-3 of 3'},
  documentElement:{scrollHeight:1500},querySelector:()=>null,
  querySelectorAll:q=>q.includes('product-pod')?
  ['Desk\n$\n1,259\n.\n99\n$1599.99','Save $55.00','Chair\n$99.50']
- .slice(0,revisit?3:1).map((innerText,i)=>({innerText,getAttribute:()=>'',
+ .slice(0,revisit?3:1).map((innerText,i)=>({innerText,getAttribute:()=>'',querySelectorAll:()=>[],
  querySelector:s=>s.includes('/p/')?{href:location.origin+'/p/item/'+(123456+i)}:null})):[]};
 const setTimeout=f=>f();
 """
@@ -95,7 +95,7 @@ const document={title:'Home Depot',body:{innerText:'Viewing 25-48 of 245'},
  querySelectorAll:q=>q.includes('product-pod')?
  Array.from({length:12},(_,i)=>{
  const id=123000+(step>=4?12:0)+i;
- return {innerText:'Vanity (4.6 / 33)',getAttribute:()=>'',querySelector:s=>
+ return {innerText:'Vanity (4.6 / 33)',getAttribute:()=>'',querySelectorAll:()=>[],querySelector:s=>
  s.includes('/p/')?{href:location.origin+'/p/item/'+id}:null}}):[]};
 const setTimeout=f=>f();
 """

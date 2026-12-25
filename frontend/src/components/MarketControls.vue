@@ -15,7 +15,7 @@ function setBound(field:string,side:'min'|'max',value:number|null|undefined){
   <div class="controls">
     <div class="line">
       <el-select v-model="state" aria-label="监测状态" placeholder="全部监测状态" clearable style="width:152px">
-        <el-option v-for="s in monitoring?['待监测','今日已测','动销达标','未达标','已入库']:['已加入监测','未加入监测']" :key="s" :value="s"/>
+        <el-option v-for="s in monitoring?['待监测','今日已测','已确认','初筛通过','积累中','初筛未过','建议移出','已入库']:['已加入监测','未加入监测']" :key="s" :value="s"/>
       </el-select>
       <el-button :type="count?'primary':'default'" plain @click="expanded=!expanded">{{expanded?'收起筛选':'数值筛选'}}{{count?' ('+count+')':''}}</el-button>
       <el-button link type="primary" @click="$emit('reset')">重置</el-button>

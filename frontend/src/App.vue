@@ -7,6 +7,7 @@ import {suppliersByName, points, scoreHint, readReport, report as supplierReport
 import SupplierPanel from './components/SupplierPanel.vue'
 import ModelSettings from './components/ModelSettings.vue'
 import ListingSheets from './components/ListingSheets.vue'
+import AgentPanel from './components/AgentPanel.vue'
 import LowesPanel from './components/LowesPanel.vue'
 import { ref, onMounted, onUnmounted, computed, reactive } from 'vue'
 import { api } from './api'
@@ -15,7 +16,7 @@ import ProductThumbnail from './components/ProductThumbnail.vue'
 
 import MonitorPanel from './components/MonitorPanel.vue'
 import CompetitorHistory from './components/CompetitorHistory.vue'
-import { DataBoard, Goods, Refresh, Search, Setting, TrendCharts, Box, Shop, EditPen, CollectionTag, ArrowDown, ArrowRight } from '@element-plus/icons-vue'
+import { DataBoard, Goods, Refresh, Search, Setting, TrendCharts, Box, Shop, EditPen, CollectionTag, Monitor, ArrowDown, ArrowRight } from '@element-plus/icons-vue'
 
 
 const section = ref('每日监控')
@@ -124,7 +125,7 @@ function switchMarket(value:string) {
   localStorage.setItem('giga.market',value)
   active.value=platformTitle.value
 }
-const menu = computed(() => [['总览', DataBoard], ['全部产品', Goods],
+const menu = computed(() => [['总览', DataBoard], ['AI 督导', Monitor], ['全部产品', Goods],
   ['采集任务', Refresh],['重点监测',DataBoard],['规则选品', TrendCharts],['云仓匹配', Goods],['选品库', CollectionTag],
   ...(user.value?.role==='viewer'?[]:[['Listing 审核', EditPen]]), ['供应商', Shop],
   ...(isAdmin.value?[['设置', Setting]]:[])] as any[])
@@ -263,7 +264,7 @@ onUnmounted(() => clearInterval(captureTimer))
         <LowesPanel v-if="active===platformTitle" :key="market+'|'+marketCategory" :hd="market==='hd'" :view="platformView"
           :category="marketCategory" :categories="categories" @category="chooseMarketCategory"/>
         <template v-else>
-        <div class="headline"><div><h1>{{ active === '总览' ? '全类目经营总览' : active === '采集任务' ? section : active }}</h1><p>{{ active === '供应商' ? '仅统计 GIGA 收藏夹商品，未覆盖供应商全店。货值变化不代表销量。' : active === '设置' ? '配置平台使用的 AI 模型和 API 连接。' : active === 'Listing 审核' ? '从云仓导入后自动识别规格、生成两版文案，逐件审核后导出。' : active === '总览' ? '收藏夹商品按类目自动分区，统一观察商品数、库存与价格。' : active === '历史竞品查询' ? '按采集任务查询历史商品，实时匹配请使用云仓匹配。' : active === '采集任务' ? ({'重点监测':'固定跟踪高潜力竞品，用多日详情数据评估是否值得选品。','每日监控':'查看商品价格、评论和评分的每日变化。','分区管理':'细分超出 29 页的搜索结果，扩大商品覆盖。','采集计划':'立即发现商品，或安排每天自动执行。','执行记录':'查看各类目任务进度，选择记录查看商品。'} as Record<string,string>)[section] : active === '全部产品' ? '浏览全部 GIGA 收藏夹商品与完整库存口径。' : '浏览该类目下的 GIGA 收藏夹商品与完整库存口径。' }}</p></div><div v-if="active==='采集任务' && section!=='执行记录'" class="scope"><b>Home Depot</b><el-select v-model="scope" filterable style="width:245px" @change="captureError=''"><el-option v-for="c in categories" :key="c.name" :value="c.name" :label="c.name"/></el-select></div><el-tag v-else type="success"  effect="light" round>生产环境</el-tag></div>
+        <div v-if="active!=='AI 督导'" class="headline"><div><h1>{{ active === '总览' ? '全类目经营总览' : active === '采集任务' ? section : active }}</h1><p>{{ active === '供应商' ? '仅统计 GIGA 收藏夹商品，未覆盖供应商全店。货值变化不代表销量。' : active === '设置' ? '配置平台使用的 AI 模型和 API 连接。' : active === 'Listing 审核' ? '从云仓导入后自动识别规格、生成两版文案，逐件审核后导出。' : active === '总览' ? '收藏夹商品按类目自动分区，统一观察商品数、库存与价格。' : active === '历史竞品查询' ? '按采集任务查询历史商品，实时匹配请使用云仓匹配。' : active === '采集任务' ? ({'重点监测':'固定跟踪高潜力竞品，用多日详情数据评估是否值得选品。','每日监控':'查看商品价格、评论和评分的每日变化。','分区管理':'细分超出 29 页的搜索结果，扩大商品覆盖。','采集计划':'立即发现商品，或安排每天自动执行。','执行记录':'查看各类目任务进度，选择记录查看商品。'} as Record<string,string>)[section] : active === '全部产品' ? '浏览全部 GIGA 收藏夹商品与完整库存口径。' : '浏览该类目下的 GIGA 收藏夹商品与完整库存口径。' }}</p></div><div v-if="active==='采集任务' && section!=='执行记录'" class="scope"><b>Home Depot</b><el-select v-model="scope" filterable style="width:245px" @change="captureError=''"><el-option v-for="c in categories" :key="c.name" :value="c.name" :label="c.name"/></el-select></div><el-tag v-else type="success"  effect="light" round>生产环境</el-tag></div>
         <div v-if="result" class="result"><b>全量同步结果</b><pre>{{ JSON.stringify(result, null, 2) }}</pre></div>
 
         <template v-if="active === '总览'">
@@ -393,6 +394,7 @@ onUnmounted(() => clearInterval(captureTimer))
           <div class="pager"><span>共 {{ captureTotal }} 条</span><el-pagination v-model:current-page="capturePageNo" :page-size="100" :total="captureTotal" layout="prev, pager, next" @current-change="loadCaptureItems" /></div>
           </template>
         </template>
+        <AgentPanel v-else-if="active==='AI 督导'"/>
         <SupplierPanel v-else-if="active==='供应商'" :snapshot="overview.snapshot_time" />
         <ModelSettings v-else-if="active==='设置'" />
         <ListingSheets v-else-if="active==='Listing 审核'" :categories="categories" />

@@ -1,11 +1,13 @@
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from datetime import date,timedelta
 from unittest.mock import patch,Mock
 from sqlalchemy import create_engine,select
 from sqlalchemy.orm import sessionmaker
 import backend.main
-from backend import competitors as c, focus as f, hd_selection as hd
+from backend import agent_store, competitors as c, focus as f, hd_selection as hd
 
 
 class HomeDepotTest(unittest.TestCase):
@@ -16,12 +18,14 @@ class HomeDepotTest(unittest.TestCase):
         factory=sessionmaker(engine,expire_on_commit=False)
         self.enterContext(patch.object(c,'SessionLocal',factory))
         self.db=self.enterContext(factory())
-        self.stock={'S':dict(sku='S',name='36 inch White Single Sink Bathroom Vanity with Quartz Top',stock=5,cost=90)}
+        folder=self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(agent_store,'DB',Path(folder)/'agent.db'))
+        self.stock={'S':dict(sku='S',name='36 inch White Single Sink Bathroom Vanity with Quartz Top',stock=50,cost=90)}
         self.enterContext(patch.object(hd.selection,'supply',return_value=self.stock))
 
     def item(self,pid,**values):
         p=dict(product_id=pid,title='36-in White Single Sink Bathroom Vanity with Quartz Top',
-               url='https://www.homedepot.com/p/test/'+pid,rating=4.4,reviews=50,price=100,position=1)
+               url='https://www.homedepot.com/p/test/'+pid,rating=4.4,reviews=50,price=400,position=1)
         return {**p,**values}
 
     def record(self,items,day=None):
@@ -56,20 +60,40 @@ class HomeDepotTest(unittest.TestCase):
         hd.member('1',True)
         self.assertEqual(hd.status()['watching'],['1'])
 
-    def test_admit_once_after_five_consecutive_days(self):
-        self.record([self.item(str(i)) for i in range(9)],date.today()-timedelta(days=6))
+    def test_admit_once_after_two_steady_weeks(self):
+        self.record([self.item(str(i)) for i in range(9)],date.today()-timedelta(days=20))
         plan=f.get_plan(self.db)
         plan.members='{"0":"manual"}'
         self.db.commit()
-        for i in [0,1,3,4,2]:
-            self.record([self.item('0',reviews=10+i,rating=4.2+i/10,source_category=f.SOURCE)],date.today()-timedelta(days=4-i))
+        for ago in range(13,-1,-1):
+            if ago in (9,4): continue   # 两天缺测不会清零
+            self.record([self.item('0',reviews=60-ago,rating=4.3,source_category=f.SOURCE)],date.today()-timedelta(days=ago))
             hd.report(self.db,True,True)
             self.db.commit()
-            self.assertEqual(len(hd.matching()['library']),int(i==2))
-        self.assertEqual(hd.monitoring()['items'][0]['metrics']['days'],5)
+            self.assertEqual(len(hd.matching()['library']),int(ago==0))
+        row=hd.monitoring()['items'][0]['metrics']
+        self.assertEqual((row['stage'],row['span'],row['total'],row['daily']),('已确认',14,12,1.0))
         self.assertEqual(hd.matching()['library'][0]['sku'],'S')
         self.assertEqual(json.loads(plan.members),{})
         self.assertEqual(hd.status()['picks'],1)
+
+    def test_members_added_after_todays_run_are_still_collected(self):
+        self.record([self.item('1',source_category=f.SOURCE),self.item('2')])
+        plan=f.get_plan(self.db)
+        plan.members='{"1":"热款","2":"热款"}'
+        self.db.commit()
+        cp=dict(day=str(date.today()))
+        f.plan_details(self.db,cp)
+        self.assertEqual((cp['pending'],cp['measured']),(['2'],1))
+
+    def test_products_without_a_source_use_no_page_quota(self):
+        self.record([self.item('1'),self.item('2',title='60-in Black Double Sink Bathroom Vanity with Quartz Top')])
+        plan=f.get_plan(self.db)
+        plan.members='{"1":"热款","2":"热款"}'
+        self.db.commit()
+        cp=dict(day=str(date.today()))
+        f.plan_details(self.db,cp)
+        self.assertEqual((cp['pending'],cp['idle']),(['1'],1))
 
     def test_daily_chrome_provider(self):
         from backend import hd_daily
