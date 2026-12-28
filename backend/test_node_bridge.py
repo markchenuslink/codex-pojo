@@ -74,6 +74,33 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(upload(b'{"records":[]}'),422)
                 self.assertEqual(upload(b' '*(2**21+1)),413)
                 self.assertEqual(status('hd-trials'),401)
+                from mac.plan_worker import collect
+                def poll(post):
+                    return post('mac/poll')
+                def claim():
+                    return run('127.0.0.1',pin,state,port,worker=poll)
+                self.assertIsNone(claim()['task'])
+                with sqlite3.connect(state/'bridge.db') as cfg:
+                    cfg.execute('INSERT INTO mac_plan VALUES(1,?,?,?)',(json.dumps(dict(enabled=True,at='00:00')),'tester',time.time()))
+                cfg.close()
+                with patch('backend.mac_plan.central_gate',return_value='cooldown'):
+                    self.assertIsNone(claim()['task'])
+                with patch('backend.mac_plan.central_gate',return_value=''):
+                    plan=claim()
+                    self.assertEqual(plan['task'],'hd-list')
+                    self.assertIsNone(claim()['task'])
+                self.assertEqual(collect(plan,lambda path:dict(cooldown=15)),'受限停止')
+                def fake(path,data=None):
+                    if path=='status':
+                        return dict(plan={},watch=dict(running=False),jobs=[dict(id=7,state='完成')])
+                    if path=='jobs': return dict(id=7)
+                    self.assertEqual(path,'items?job=7')
+                    return [dict(id=45,title='test')]
+                record=collect(plan,fake,lambda n:None)
+                bundle.write_text(json.dumps(record))
+                digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
+                ack=run('127.0.0.1',pin,state,port,bundle=bundle,key=plan['ref'],sha256=digest)
+                self.assertEqual(ack['record_count'],1)
                 db.execute("INSERT INTO node_state VALUES('mac-mini',0)")
                 db.commit()
                 self.assertEqual(status('claim/mock'),403)

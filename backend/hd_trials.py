@@ -96,6 +96,9 @@ def install(app, connect, state):
                 raise HTTPException(409, 'Key or digest already bound to another upload')
             received = old[2] if old else time.time()
             if not old:
+                if key.startswith('mac-hd-'):
+                    if not db.execute("UPDATE mac_runs SET state='已回传' WHERE ref=? AND state='已领取'",(key,)).rowcount:
+                        raise HTTPException(409,'No active plan job')
                 index_records(db,key,rows)
                 db.execute('INSERT INTO hd_trials VALUES(?,?,?,?,?)',
                            (key,sha,received,len(rows),raw))

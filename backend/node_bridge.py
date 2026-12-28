@@ -36,6 +36,8 @@ def summary(state):
     if not path.exists():
         return {}
     with closing(sqlite3.connect(path)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bridge'").fetchone():
+            return {}
         row = db.execute('SELECT token IS NOT NULL,beat,done FROM bridge WHERE id=1').fetchone()
         return dict(paired=bool(row[0]),beat=row[1],done=row[2])
 
@@ -53,6 +55,8 @@ def create(state, peer):
             receipt TEXT, done REAL, sample TEXT)''')
         db.execute('INSERT OR IGNORE INTO bridge(id,expires) VALUES(1,?)',(time.time()+86400,))
 
+    from backend import mac_plan
+    mac_plan.install_bridge(app,connect)
     hd_trials.install(app,connect,state)
 
     def enabled():

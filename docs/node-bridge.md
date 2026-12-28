@@ -13,3 +13,11 @@ Mac 在项目根目录运行 python3 mac/bridge_check.py 主机IP 证书指纹�
 配对后运行 python3 mac/bridge_check.py HOST PIN --bundle FILE --key KEY --sha256 SHA256。客户端不修改离线队列。只在核对回执后标记已送达，保留源文件供复核。
 
 POST /v1/hd-trials 使用 Bearer 凭证、Content-Type application/json、Idempotency-Key（16 到 128 位字母、数字、下划线或连字符）、X-Content-SHA256（原始文件摘要）和 X-Pojo-Schema（pojo-hd-trial-v1）。原样发送 UTF-8 JSON 对象，records 为 1 到 5000 个非空对象的数组。包上限 2 MiB，需 Content-Length。原始字节保存到 .team/bridge.db 的 hd_trials 表供复核。可用本机 .team/expected-trials.json 按键指定 [摘要,字节数,记录数]。响应 pending_review 表示暂存成功，不代表正式商品入库。相同键及内容重试返回 duplicate=true，键与内容冲突返回 409，格式或摘要错误返回 422。
+
+## Mac 每日列表采集
+
+仅限 Home Depot 的 Bathroom Vanities。先启动 Mac 项目后端与采集 Chrome，完成配对后，在仓库根目录执行：
+
+    .venv/bin/python -m mac.plan_worker HOST PIN
+
+HOST 是中央服务的 Tailscale IPv4，PIN 是已核实的 SHA-256 证书指纹。保持进程运行，每分钟检查一次计划。使用已有采集后端，不执行任意命令。计划默认为关闭，Windows 时间达到执行时刻后，允许当日补领一次。两台机器都应停用同类本机列表计划。中央冷却、同日拦截、平台忙碌或无法确认中央状态时不下发。采集中停用计划仅影响后续任务。中断进程后当天不会自动重采。上传失败后本地 pending-hd.json 在下次轮询时重试，原始采集记录保留在 Mac 后端。结果存入独立复核表。采集提示词不作为脚本执行。

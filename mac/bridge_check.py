@@ -10,7 +10,7 @@ from pathlib import Path
 import ssl
 
 
-def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None, collect_cache=False):
+def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None, collect_cache=False, worker=None):
     ipaddress.IPv4Address(host)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     # Private self-signed server. Pin the whole DER certificate before sending HTTP.
@@ -44,6 +44,10 @@ def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None, col
         finally:
             conn.close()
 
+    if worker:
+        if not token:
+            raise RuntimeError('Pair first')
+        return worker(post)
     if collect_cache:
         if not token or bundle is None:
             raise RuntimeError('Pair first and specify --bundle')
