@@ -1,4 +1,6 @@
 import hashlib
+import json
+import os
 import socket
 import sqlite3
 import ssl
@@ -44,6 +46,27 @@ class BridgeTest(unittest.TestCase):
                     return requests.post(url+path,verify=cert,timeout=4).status_code
                 self.assertEqual(status('pair'),409)
                 self.assertEqual(status('heartbeat'),401)
+                bundle=state/'test.json'
+                raw=json.dumps(dict(schema='pojo-hd-trial-v1',records=[dict(pid=n) for n in range(88)])).encode().ljust(127375)
+                bundle.write_bytes(raw)
+                key='a'*32
+                sha=hashlib.sha256(raw).hexdigest()
+                for repeat in (False,True):
+                    ack=run('127.0.0.1',pin,state,port,bundle=bundle,key=key,sha256=sha)
+                    self.assertEqual(ack['duplicate'],repeat)
+                with sqlite3.connect(state/'bridge.db') as store:
+                    self.assertEqual(store.execute('SELECT payload FROM hd_trials').fetchall(),[(raw,)])
+                store.close()
+                def upload(data,claimed=None):
+                    return requests.post(url+'hd-trials',data=data,verify=cert,timeout=4,
+                        headers={'Authorization':'Bearer '+os.environ['POJO_NODE_TOKEN'],
+                                 'Content-Type':'application/json','X-Pojo-Schema':'pojo-hd-trial-v1',
+                                 'Idempotency-Key':key,'X-Content-SHA256':claimed or hashlib.sha256(data).hexdigest()}).status_code
+                self.assertEqual(upload(raw+b' '),409)
+                self.assertEqual(upload(raw,'0'*64),422)
+                self.assertEqual(upload(b'{"records":[]}'),422)
+                self.assertEqual(upload(b' '*(2**21+1)),413)
+                self.assertEqual(status('hd-trials'),401)
                 db.execute("INSERT INTO node_state VALUES('mac-mini',0)")
                 db.commit()
                 self.assertEqual(status('claim/mock'),403)

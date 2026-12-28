@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
 from backend.team_start import certificate
+from backend import hd_trials
 
 STATE = Path(__file__).resolve().parents[1]/'.team'
 PORT = 8743
@@ -52,6 +53,8 @@ def create(state, peer):
             receipt TEXT, done REAL, sample TEXT)''')
         db.execute('INSERT OR IGNORE INTO bridge(id,expires) VALUES(1,?)',(time.time()+86400,))
 
+    hd_trials.install(app,connect,state)
+
     def enabled():
         with closing(sqlite3.connect((state/'accounts.db').as_uri()+'?mode=ro',uri=True)) as db:
             row = db.execute("SELECT enabled FROM node_state WHERE id='mac-mini'").fetchone()
@@ -62,7 +65,8 @@ def create(state, peer):
         if req.client.host != peer or req.method != 'POST':
             return Response(status_code=403)
         length = req.headers.get('content-length','')
-        if 'transfer-encoding' in req.headers or not length.isdigit() or int(length)>4096:
+        limit = hd_trials.LIMIT if req.url.path == hd_trials.PATH else 4096
+        if 'transfer-encoding' in req.headers or not length.isdigit() or len(length)>10 or int(length)>limit:
             return Response(status_code=413)
         if not enabled():
             return Response(status_code=403)

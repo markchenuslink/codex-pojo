@@ -7,3 +7,9 @@ Windows 在 .team/bridge-host.txt 写入本机 Tailscale IPv4，在 .team/nodes.
 Mac 在项目根目录运行 python3 mac/bridge_check.py 主机IP 证书指纹。无需第三方库。首次 POST /v1/pair 自动领用 POJO_NODE_TOKEN，保存到 ~/.config/pojo-node/POJO_NODE_TOKEN，权限 0600。后续优先使用同名环境变量，其次读取该文件。禁止回显、提交或发送凭证。配对冲突或证书指纹不匹配时停止并联系管理员。
 
 其余接口均用 POST 和 Authorization Bearer 鉴权。/v1/heartbeat 登记一次心跳，/v1/claim/mock 返回固定模拟任务和回执编号，/v1/result 幂等写入独立的 .team/bridge.db，/v1/status 返回配对、心跳和完成时间。/v1/claim/disabled 与 /v1/claim/cooldown 是模拟拒绝分支，不能证明实际平台冷却已联动。真实节点停用由账号库 node_state 控制。此服务无正式任务、网页采集、生产提示词读取和商品入库功能。
+
+## HD 试采包补传
+
+配对后运行 python3 mac/bridge_check.py HOST PIN --bundle FILE --key KEY --sha256 SHA256。客户端不修改离线队列。只在核对回执后标记已送达，保留源文件供复核。
+
+POST /v1/hd-trials 使用 Bearer 凭证、Content-Type application/json、Idempotency-Key（16 到 128 位字母、数字、下划线或连字符）、X-Content-SHA256（原始文件摘要）和 X-Pojo-Schema（pojo-hd-trial-v1）。原样发送 UTF-8 JSON 对象，records 为 1 到 5000 个非空对象的数组。包上限 2 MiB，需 Content-Length。原始字节保存到 .team/bridge.db 的 hd_trials 表供复核。可用本机 .team/expected-trials.json 按键指定 [摘要,字节数,记录数]。响应 pending_review 表示暂存成功，不代表正式商品入库。相同键及内容重试返回 duplicate=true，键与内容冲突返回 409，格式或摘要错误返回 422。

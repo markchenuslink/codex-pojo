@@ -10,7 +10,7 @@ from pathlib import Path
 import ssl
 
 
-def run(host, pin, folder, port=8743):
+def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None):
     ipaddress.IPv4Address(host)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     # Private self-signed server. Pin the whole DER certificate before sending HTTP.
@@ -30,13 +30,33 @@ def run(host, pin, folder, port=8743):
             headers = {'Content-Type':'application/json'}
             if token:
                 headers['Authorization']='Bearer '+token
-            conn.request('POST','/v1/'+path,json.dumps(body or {}),headers)
+            if isinstance(body,bytes):
+                headers.update({'Idempotency-Key':key,'X-Content-SHA256':sha256,
+                                'X-Pojo-Schema':'pojo-hd-trial-v1'})
+                payload = body
+            else:
+                payload = json.dumps(body or {})
+            conn.request('POST','/v1/'+path,payload,headers)
             response = conn.getresponse()
             if response.status != expected:
                 raise RuntimeError(f'{path}: HTTP {response.status}')
             return json.loads(response.read()) if expected==200 else None
         finally:
             conn.close()
+
+    if bundle is not None:
+        if not token or not key or not sha256:
+            raise RuntimeError('Pair first, then provide --key and --sha256')
+        raw = bundle.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != sha256:
+            raise RuntimeError('Local file digest mismatch')
+        count = len(json.loads(raw.decode('utf-8-sig'))['records'])
+        receipt = post('hd-trials',raw)
+        if (receipt['sha256'],receipt['bytes'],receipt['record_count'],receipt['idempotency_key'],
+            receipt['status']) != (sha256,len(raw),count,key,'pending_review'):
+            raise RuntimeError('Unexpected receipt. Keep queued file.')
+        print(json.dumps(receipt))
+        return receipt
 
     if not token:
         with open(file,'x',opener=lambda name,flags: os.open(name,flags,0o600)) as out:
@@ -71,5 +91,9 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('host')
     parser.add_argument('pin')
+    parser.add_argument('--bundle',type=Path)
+    parser.add_argument('--key')
+    parser.add_argument('--sha256')
     args = parser.parse_args()
-    run(args.host,args.pin,Path.home()/'.config'/'pojo-node')
+    run(args.host,args.pin,Path.home()/'.config'/'pojo-node',
+        bundle=args.bundle,key=args.key,sha256=args.sha256)
