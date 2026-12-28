@@ -24,11 +24,46 @@ def invalid_number(value):
     raise ValueError('Non-finite number')
 
 
+def index_records(db, key, rows):
+    def values():
+        seen = set()
+        for n, row in enumerate(rows, 1):
+            pid = next((str(row[k]).strip() for k in ('pid','product_id','productId','itemId','item_id','internet_number','id')
+                        if isinstance(row.get(k),(str,int)) and str(row[k]).strip()), '')
+            issue = 'missing_id' if not pid else 'duplicate_id' if pid in seen else ''
+            seen.add(pid)
+            yield key,n,pid,issue,json.dumps(row,ensure_ascii=True,allow_nan=False)
+    db.executemany('INSERT INTO trial_items VALUES(?,?,?,?,?)',values())
+
+
 def install(app, connect, state):
-    with closing(connect()) as db:
+    with closing(connect()) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS hd_trials(
             ref TEXT PRIMARY KEY, sha TEXT UNIQUE NOT NULL, received REAL NOT NULL,
             total INTEGER NOT NULL, payload BLOB NOT NULL)""")
+
+        db.execute("""CREATE TABLE IF NOT EXISTS trial_items(
+            ref TEXT, seq INTEGER, pid TEXT, issue TEXT, body TEXT, PRIMARY KEY(ref,seq))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS pull_jobs(
+            ref TEXT PRIMARY KEY, sha TEXT, size INTEGER, total INTEGER, claimed REAL)""")
+        db.execute('BEGIN IMMEDIATE')
+        for key,raw in db.execute('SELECT ref,payload FROM hd_trials t WHERE NOT EXISTS (SELECT 1 FROM trial_items i WHERE i.ref=t.ref)'):
+            index_records(db,key,json.loads(raw.decode('utf-8-sig'))['records'])
+        manifest = state/'expected-trials.json'
+        if manifest.exists():
+            for key,values in json.loads(manifest.read_text(encoding='utf-8-sig')).items():
+                db.execute('INSERT OR IGNORE INTO pull_jobs VALUES(?,?,?,?,NULL)',(key,*values))
+
+    @app.post('/v1/claim/cached-hd')
+    def claim_cached():
+        with closing(connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            job = db.execute("""SELECT ref,sha,size,total FROM pull_jobs j WHERE NOT EXISTS
+                (SELECT 1 FROM hd_trials t WHERE t.ref=j.ref AND t.sha=j.sha) ORDER BY rowid LIMIT 1""").fetchone()
+            if not job:
+                return dict(task=None)
+            db.execute('UPDATE pull_jobs SET claimed=? WHERE ref=?',(time.time(),job[0]))
+            return dict(task='cached-hd',key=job[0],sha256=job[1],size=job[2],total=job[3])
 
     def receive(raw, key, claimed, schema):
         if not re.fullmatch('[a-zA-Z0-9_-]{16,128}', key):
@@ -61,6 +96,7 @@ def install(app, connect, state):
                 raise HTTPException(409, 'Key or digest already bound to another upload')
             received = old[2] if old else time.time()
             if not old:
+                index_records(db,key,rows)
                 db.execute('INSERT INTO hd_trials VALUES(?,?,?,?,?)',
                            (key,sha,received,len(rows),raw))
         return dict(status='pending_review',idempotency_key=key,sha256=sha,

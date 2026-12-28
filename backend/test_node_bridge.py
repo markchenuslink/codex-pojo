@@ -46,15 +46,22 @@ class BridgeTest(unittest.TestCase):
                     return requests.post(url+path,verify=cert,timeout=4).status_code
                 self.assertEqual(status('pair'),409)
                 self.assertEqual(status('heartbeat'),401)
-                bundle=state/'test.json'
+                bundle=state/'hd_trial_upload_bundle.json'
                 raw=json.dumps(dict(schema='pojo-hd-trial-v1',records=[dict(pid=n) for n in range(88)])).encode().ljust(127375)
                 bundle.write_bytes(raw)
                 key='a'*32
                 sha=hashlib.sha256(raw).hexdigest()
-                for repeat in (False,True):
+                with sqlite3.connect(state/'bridge.db') as setup:
+                    setup.execute('INSERT INTO pull_jobs VALUES(?,?,?,?,NULL)',(key,sha,len(raw),88))
+                setup.close()
+                ack=run('127.0.0.1',pin,state,port,bundle=bundle,collect_cache=True)
+                self.assertFalse(ack['duplicate'])
+                self.assertIsNone(run('127.0.0.1',pin,state,port,bundle=bundle,collect_cache=True))
+                for repeat in (True,):
                     ack=run('127.0.0.1',pin,state,port,bundle=bundle,key=key,sha256=sha)
                     self.assertEqual(ack['duplicate'],repeat)
                 with sqlite3.connect(state/'bridge.db') as store:
+                    self.assertEqual(store.execute('SELECT count(*) FROM trial_items').fetchone()[0],88)
                     self.assertEqual(store.execute('SELECT payload FROM hd_trials').fetchall(),[(raw,)])
                 store.close()
                 def upload(data,claimed=None):

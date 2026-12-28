@@ -10,7 +10,7 @@ from pathlib import Path
 import ssl
 
 
-def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None):
+def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None, collect_cache=False):
     ipaddress.IPv4Address(host)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     # Private self-signed server. Pin the whole DER certificate before sending HTTP.
@@ -44,6 +44,17 @@ def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None):
         finally:
             conn.close()
 
+    if collect_cache:
+        if not token or bundle is None:
+            raise RuntimeError('Pair first and specify --bundle')
+        post('heartbeat')
+        job = post('claim/cached-hd')
+        if job['task'] is None:
+            print('No queued cache task')
+            return
+        if job['task'] != 'cached-hd' or bundle.name != 'hd_trial_upload_bundle.json':
+            raise RuntimeError('Only the local HD trial bundle is supported')
+        key,sha256 = job['key'],job['sha256']
     if bundle is not None:
         if not token or not key or not sha256:
             raise RuntimeError('Pair first, then provide --key and --sha256')
@@ -51,6 +62,8 @@ def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None):
         if hashlib.sha256(raw).hexdigest() != sha256:
             raise RuntimeError('Local file digest mismatch')
         count = len(json.loads(raw.decode('utf-8-sig'))['records'])
+        if collect_cache and (len(raw),count) != (job['size'],job['total']):
+            raise RuntimeError('Unexpected file size or record count')
         receipt = post('hd-trials',raw)
         if (receipt['sha256'],receipt['bytes'],receipt['record_count'],receipt['idempotency_key'],
             receipt['status']) != (sha256,len(raw),count,key,'pending_review'):
@@ -91,9 +104,10 @@ if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('host')
     parser.add_argument('pin')
+    parser.add_argument('--collect-cache',action='store_true')
     parser.add_argument('--bundle',type=Path)
     parser.add_argument('--key')
     parser.add_argument('--sha256')
     args = parser.parse_args()
     run(args.host,args.pin,Path.home()/'.config'/'pojo-node',
-        bundle=args.bundle,key=args.key,sha256=args.sha256)
+        bundle=args.bundle,key=args.key,sha256=args.sha256,collect_cache=args.collect_cache)
