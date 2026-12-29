@@ -157,6 +157,7 @@ def report(db,market=False,admit=False):
     pool={pid:product(pid,p) for pid,p in latest.items()}
     engine=selection.Market(pool.values(),stock,'hd') if market else None
     rows=[]
+    notes = focus.detail_log(db,str(date.today()))[0] if not admit else {}
     for pid in members:
         if pid not in pool: continue
         days=sorted((d for d in history[pid] if str(d)>=joined.get(pid,'') and watch.valid(history[pid][d])),reverse=True)[:watch.WINDOW]
@@ -164,6 +165,8 @@ def report(db,market=False,admit=False):
         metrics=watch.assess(samples,rule,date.today())
         item=pool[pid]
         row=dict(item,metrics=metrics,admitted=None,samples=[dict(day=d,**s) for d,s in samples.items()])
+        row['update_note'] = ('今日已更新' if days and days[0]==date.today()
+                              else notes.get(pid,'暂无今日补查明细'))
         if engine:
             result=engine.evaluate(item,rule,row['samples'][0] if days else item)
             row['market']=result

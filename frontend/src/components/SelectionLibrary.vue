@@ -4,14 +4,14 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { ArrowRight, Search } from '@element-plus/icons-vue'
 import { api } from '../api'
-import { protect, user } from '../team'
+import { can, protect, user } from '../team'
 import { choose, firstStage, money, sorts, sourceUrl, stages, type Row } from '../library'
 import OfferFacts from './OfferFacts.vue'
 import ProductThumbnail from './ProductThumbnail.vue'
 import SupplierScore from './SupplierScore.vue'
 
 const emit=defineEmits<{open:[name:string]}>()
-const isAdmin=computed(()=>!user.value||user.value.role==='admin'), viewer=computed(()=>user.value?.role==='viewer')
+const isAdmin=computed(()=>!user.value||user.value.role==='admin'), viewer=computed(()=>!can('selection'))
 const names:Record<string,string>={hd:'Home Depot',lowes:'Lowe’s'}
 const data=ref<any>(null), error=ref(''), busy=ref(false), opened=ref('')
 const stage=ref(''), platform=ref(''), category=ref(''), query=ref(''), reason=ref(''), sort=ref(''), page=ref(1)

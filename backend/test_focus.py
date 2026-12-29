@@ -11,7 +11,7 @@ import backend.focus as f
 
 
 class FocusTest(unittest.TestCase):
-    def test_detail_restarts_once_and_keeps_pending_on_failure(self):
+    def test_detail_retries_once_without_pausing_queue(self):
         for first in (None,TimeoutError()):
             for second in (None,self.product(1)):
                 cp=dict(size=1,pending=['1'])
@@ -21,7 +21,7 @@ class FocusTest(unittest.TestCase):
                     self.assertEqual(read.call_count,2)
                     self.assertEqual(restart.call_count,1)
                     self.assertEqual(cp['pending'],['1'])
-                    if not second: self.assertEqual(row.status,'已暂停')
+                    self.assertEqual(row.status,'运行中')
 
     def test_denial_keeps_pending_without_restart(self):
         row=Mock(status='运行中')
@@ -110,6 +110,61 @@ class FocusTest(unittest.TestCase):
             self.assertEqual(read.call_args.args[-1]['product_id'],'2')
             self.assertEqual(row.status,'完成')
         self.assertEqual([r['days'] for r in f.report()['watched']],[1,1])
+
+    def test_failed_item_does_not_block_next_or_repeat_today(self):
+        self.capture(self.product(1),self.product(2))
+        f.update('queue')
+        cid=self.capture()
+        cp=dict(day=str(date.today()),focus=True,pending=['1','2'],size=2,failed=[])
+        with self.sessions() as db, patch('backend.pacing.status',return_value={'left':8}), patch.object(
+                c,'read_detail',side_effect=[None,None,self.product(2)]) as read:
+            row=db.get(c.Capture,cid)
+            f.collect(db,row,cp,{},None,None,c.ChromeReader())
+            self.assertEqual([call.args[-1]['product_id'] for call in read.call_args_list],['1','1','2'])
+            self.assertEqual(cp['failed'],['1'])
+            self.assertEqual(row.status,'不完整')
+            notes,tried,last=f.detail_log(db,cp['day'])
+            self.assertEqual(tried,{'1'})
+            self.assertIn('重试后仍失败',notes['1'])
+            self.assertEqual(notes['2'],'今日已更新')
+            self.assertEqual(last['1'],cp['day'])
+            self.assertFalse(f.detail_log(db,str(date.today()+timedelta(days=1)))[1])
+            f.collect(db,row,dict(cp,pending=['1']),{},None,None,c.ChromeReader())
+            self.assertEqual(read.call_count,3)
+
+    def test_legacy_failure_does_not_requeue_today(self):
+        cid=self.capture()
+        with self.sessions() as db:
+            row=db.get(c.Capture,cid)
+            row.status='已暂停'
+            row.error='重点监测 · 重启后仍未恢复 · 详情缺少有效价格、评分或评论'
+            row.checkpoint=json.dumps(dict(focus=True,day=str(date.today()),pending=['1','2']))
+            db.commit()
+            self.assertEqual(f.detail_log(db,str(date.today()))[1],{'1'})
+
+    def test_focus_queues_all_eligible_items_and_retries_without_daily_cap(self):
+        self.capture(self.product(1),self.product(2))
+        f.update('queue')
+        cid=self.capture()
+        cp=dict(day=str(date.today()),focus=True,failed=[])
+        with self.sessions() as db, patch('backend.pacing.status',return_value={'left':0}), patch(
+                'backend.funnel.market_for',return_value=Mock(stock={})), patch.object(
+                c,'read_detail',side_effect=[None,self.product(1),self.product(2)]) as read:
+            f.plan_details(db,cp)
+            self.assertEqual(cp['pending'],['1','2'])
+            self.assertEqual(cp['skipped'],0)
+            f.collect(db,db.get(c.Capture,cid),cp,{},None,None,c.ChromeReader())
+            self.assertEqual(read.call_count,3)
+            self.assertEqual(cp['failed'],[])
+            self.assertEqual(cp['detail_notes'],{'1':'今日已更新','2':'今日已更新'})
+
+    def test_rotation_orders_by_source_then_last_attempt(self):
+        today=date.today()
+        def entry(pid,age,state='可做'):
+            return dict(id=pid,days={today-timedelta(days=age)} if age else set(),manual=True,state=state)
+        rows=[entry('1',0),entry('2',7),entry('3',0),entry('4',0,'无货源')]
+        ranked=f.rotate_details(rows,{'1':str(today-timedelta(days=1))})
+        self.assertEqual([e['id'] for e in ranked],['3','2','1','4'])
 
     def test_empty_day_and_untrusted_link(self):
         self.capture(dict(self.product(1),url='https://example.org/p/test/1'))

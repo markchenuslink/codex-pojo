@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { user } from './team'
-const isAdmin = computed(()=>!user.value || user.value.role==='admin')
-const teamMode=import.meta.env.PROD
+import { user, can } from './team'
+const isAdmin = computed(()=>user.value?.role==='admin')
 import TeamMenu from './TeamMenu.vue'
 import {suppliersByName, points, scoreHint, readReport, report as supplierReport} from './supplierScores'
 import SupplierPanel from './components/SupplierPanel.vue'
@@ -10,6 +9,7 @@ import ListingSheets from './components/ListingSheets.vue'
 import AgentPanel from './components/AgentPanel.vue'
 import SelectionLibrary from './components/SelectionLibrary.vue'
 import CategoryPlan from './components/CategoryPlan.vue'
+import ProductCatalog from './components/ProductCatalog.vue'
 import LowesPanel from './components/LowesPanel.vue'
 import { ref, onMounted, onUnmounted, computed, reactive } from 'vue'
 import { api } from './api'
@@ -120,7 +120,7 @@ function collectCategory(category:string){
   active.value=platformTitle.value
 }
 const platformTitle = computed(()=>market.value==='hd'?'Home Depot':'Lowe’s')
-const views = ['采集任务','重点监测','规则选品','云仓匹配']
+const views = ['采集任务','商品库','重点监测','规则选品','云仓匹配']
 function switchMarket(value:string) {
   if(!['Home Depot','Lowe’s'].includes(active.value)) platformView.value='采集任务'
   market.value=value
@@ -128,8 +128,8 @@ function switchMarket(value:string) {
   active.value=platformTitle.value
 }
 const menu = computed(() => [['总览', DataBoard], ['选品库', CollectionTag], ['类目机会', TrendCharts], ['AI 督导', Monitor], ['全部产品', Goods],
-  ['采集任务', Refresh],['重点监测',DataBoard],['规则选品', TrendCharts],['云仓匹配', Goods],
-  ...(user.value?.role==='viewer'?[]:[['Listing 审核', EditPen]]), ['供应商', Shop],
+  ['采集任务', Refresh],['商品库',Goods],['重点监测',DataBoard],['规则选品', TrendCharts],['云仓匹配', Goods],
+  ...(!can('listing')?[]:[['云仓产品表', EditPen]]), ['供应商', Shop],
   ...(isAdmin.value?[['设置', Setting]]:[])] as any[])
 const isCategory = computed(() => categories.value.some(c => c.name === active.value))
 
@@ -231,8 +231,7 @@ onUnmounted(() => clearInterval(captureTimer))
   <div class="app">
     <aside class="side">
       <div class="brand"><div class="mark">G</div><div><b>GIGA 选品中台</b><small>收藏夹 · 多类目管理</small></div></div>
-      <TeamMenu v-if="teamMode" />
-      <div v-else class="env"><i></i>生产账号 · 全量收藏夹</div>
+      <TeamMenu />
       <div class="navlabel">数据空间</div>
       <template v-for="[name, icon] in menu" :key="name">
         <template v-if="name==='采集任务'">
@@ -242,7 +241,7 @@ onUnmounted(() => clearInterval(captureTimer))
             <button :aria-pressed="market==='lowes'" @click="switchMarket('lowes')">Lowe’s</button>
           </div>
         </template>
-        <div v-if="name==='Listing 审核'" class="navlabel">运营管理</div>
+        <div v-if="name==='云仓产品表'" class="navlabel">运营管理</div>
         <div v-if="views.includes(name)" class="nav"
              :class="{on:active===platformTitle && platformView===name}" @click="active=platformTitle;platformView=name">
           <el-icon><component :is="icon"/></el-icon><span>{{name}}</span>
@@ -257,16 +256,17 @@ onUnmounted(() => clearInterval(captureTimer))
           </div>
         </div>
       </template>
-      <div v-if="!teamMode" class="sidefoot"><div class="avatar">M</div><div>本地工作区<small>SQLite · Windows</small></div></div>
     </aside>
 
     <main class="main">
       <header><div class="crumb">GIGA 商品数据 <span>/</span> <b>{{ active === '采集任务' ? '采集任务 / ' + section : active }}</b></div><div class="header-right"><span class="status"><i></i>生产 API · {{ overview.products.toLocaleString() }} SKU</span><el-button type="primary" v-if="isAdmin" :icon="Refresh" :loading="busy" @click="sync">{{ busy ? '正在同步全量数据' : '同步全量库存' }}</el-button></div></header>
       <section class="content">
-        <LowesPanel v-if="active===platformTitle" :key="market+'|'+marketCategory" :hd="market==='hd'" :view="platformView"
+        <ProductCatalog v-if="active===platformTitle && platformView==='商品库'" :key="market+'|'+marketCategory"
+          :site="market" :category="marketCategory" :categories="categories" @category="chooseMarketCategory"/>
+        <LowesPanel v-else-if="active===platformTitle" :key="market+'|'+marketCategory" :hd="market==='hd'" :view="platformView"
           :category="marketCategory" :categories="categories" @category="chooseMarketCategory"/>
         <template v-else>
-        <div v-if="!['AI 督导','选品库','类目机会'].includes(active)" class="headline"><div><h1>{{ active === '总览' ? '全类目经营总览' : active === '采集任务' ? section : active }}</h1><p>{{ active === '供应商' ? '仅统计 GIGA 收藏夹商品，未覆盖供应商全店。货值变化不代表销量。' : active === '设置' ? '配置平台使用的 AI 模型和 API 连接。' : active === 'Listing 审核' ? '从云仓导入后自动识别规格、生成两版文案，逐件审核后导出。' : active === '总览' ? '收藏夹商品按类目自动分区，统一观察商品数、库存与价格。' : active === '历史竞品查询' ? '按采集任务查询历史商品，实时匹配请使用云仓匹配。' : active === '采集任务' ? ({'重点监测':'固定跟踪高潜力竞品，用多日详情数据评估是否值得选品。','每日监控':'查看商品价格、评论和评分的每日变化。','分区管理':'细分超出 29 页的搜索结果，扩大商品覆盖。','采集计划':'立即发现商品，或安排每天自动执行。','执行记录':'查看各类目任务进度，选择记录查看商品。'} as Record<string,string>)[section] : active === '全部产品' ? '浏览全部 GIGA 收藏夹商品与完整库存口径。' : '浏览该类目下的 GIGA 收藏夹商品与完整库存口径。' }}</p></div><div v-if="active==='采集任务' && section!=='执行记录'" class="scope"><b>Home Depot</b><el-select v-model="scope" filterable style="width:245px" @change="captureError=''"><el-option v-for="c in categories" :key="c.name" :value="c.name" :label="c.name"/></el-select></div><el-tag v-else type="success"  effect="light" round>生产环境</el-tag></div>
+        <div v-if="!['AI 督导','选品库','类目机会'].includes(active)" class="headline"><div><h1>{{ active === '总览' ? '全类目经营总览' : active === '采集任务' ? section : active }}</h1><p>{{ active === '供应商' ? '仅统计 GIGA 收藏夹商品，未覆盖供应商全店。货值变化不代表销量。' : active === '设置' ? '配置平台使用的 AI 模型和 API 连接。' : active === '云仓产品表' ? '按产品表管理各品类的生成进度，逐件审核后导出。' : active === '总览' ? '收藏夹商品按类目自动分区，统一观察商品数、库存与价格。' : active === '历史竞品查询' ? '按采集任务查询历史商品，实时匹配请使用云仓匹配。' : active === '采集任务' ? ({'重点监测':'固定跟踪高潜力竞品，用多日详情数据评估是否值得选品。','每日监控':'查看商品价格、评论和评分的每日变化。','分区管理':'细分超出 29 页的搜索结果，扩大商品覆盖。','采集计划':'立即发现商品，或安排每天自动执行。','执行记录':'查看各类目任务进度，选择记录查看商品。'} as Record<string,string>)[section] : active === '全部产品' ? '浏览全部 GIGA 收藏夹商品与完整库存口径。' : '浏览该类目下的 GIGA 收藏夹商品与完整库存口径。' }}</p></div><div v-if="active==='采集任务' && section!=='执行记录'" class="scope"><b>Home Depot</b><el-select v-model="scope" filterable style="width:245px" @change="captureError=''"><el-option v-for="c in categories" :key="c.name" :value="c.name" :label="c.name"/></el-select></div><el-tag v-else type="success"  effect="light" round>生产环境</el-tag></div>
         <div v-if="result" class="result"><b>全量同步结果</b><pre>{{ JSON.stringify(result, null, 2) }}</pre></div>
 
         <template v-if="active === '总览'">
@@ -401,7 +401,7 @@ onUnmounted(() => clearInterval(captureTimer))
         <CategoryPlan v-else-if="active==='类目机会'" @collect="collectCategory"/>
         <SupplierPanel v-else-if="active==='供应商'" :snapshot="overview.snapshot_time" />
         <ModelSettings v-else-if="active==='设置'" />
-        <ListingSheets v-else-if="active==='Listing 审核'" :categories="categories" />
+        <ListingSheets v-else-if="active==='云仓产品表'" :categories="categories" />
         <div v-else class="empty"><el-icon><TrendCharts /></el-icon><h2>{{ active }}</h2><p>全量多类目数据底座已就绪，可按需扩展此业务模块。</p></div>
         </template>
       </section>

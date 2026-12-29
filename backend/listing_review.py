@@ -3,6 +3,7 @@ import html
 import importlib.util
 import os
 import subprocess
+from backend import listing_runtime
 from functools import lru_cache
 from urllib.parse import urlsplit
 from backend import product_sheets
@@ -24,6 +25,8 @@ from pydantic import Field
 from backend import listing_copy_ai as ai, listing_jobs
 
 class Reviewed(Edit):
+    agents: listing_jobs.Agents | None=None
+    scope: listing_jobs.Scope | None=None
     checked: bool=False
     preview: list[object]=Field(default_factory=list)
     corrections: dict[int,str]=Field(default_factory=dict)
@@ -58,7 +61,7 @@ def scan(urls):
         if not files:
             return []
         script=Path(__file__).with_name('listing_ocr.ps1').read_text().replace('in $args','in ($env:OCR_INPUT -split ";")')
-        proc=subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],
+        proc=listing_runtime.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],
             env={**os.environ,'OCR_INPUT':';'.join(str(x[1]) for x in files)},capture_output=True,
             timeout=90,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         lines=[line for line in proc.stdout.decode('utf8').splitlines() if line.strip()]
@@ -83,7 +86,7 @@ def identify(d):
         if m:
             put(key,m.group(1),m.group(0))
     warnings=[]
-    cat=d['_category']
+    cat=d.get('_kind',d['_category'])
     if cat==VANITY:
         try:
             sp=vanity_parser()(dict(d,desc_text=desc,assembled=specs(d)))
@@ -223,10 +226,10 @@ def copy_fields(d,facts):
     return result
 
 def copy_key(h):
-    if h in ('title','标题','上架标题','产品名称','productname'):return 'title'
+    if h in ('title','标题','上架标题','优化后标题','产品名称','productname'):return 'title'
     if h in ('总卖点','总','description','产品描述'):return 'summary'
-    if re.fullmatch(r'(h|highlight|亮点)[123]',h):return 'h'+h[-1]
-    if re.fullmatch(r'(卖点?|bullet)[1-8]',h):return 'bullet'+h[-1]
+    if re.fullmatch(r'(h|highlight|hightlight|亮点)[123]',h):return 'h'+h[-1]
+    if re.fullmatch(r'(卖点?|bullet|bulletpoint)[1-9]',h):return 'bullet'+h[-1]
     return ''
 
 
@@ -239,6 +242,8 @@ def analyze(r,d,layout):
         seller=d['_seller'],updated=d['_updated'],price=d['_price'],discounted_price=d['_sale'],
         image_url=next(iter(d['_images']),'')),d)
     auto=r.model_copy(update={k:original[k] for k in ['title','summary','highlights','bullets']})
+    if '_excel' in d:
+        auto=r.model_copy(update=d['_initial'])
     baseline=custom_values(auto,d,layout) if layout else row_values(auto,d)
     facts,warnings,desc,chars=identify(d)
     if not re.search(r'3\s*[- ]?holes?|three[- ]holes?',desc+' '+chars,re.I):
@@ -266,6 +271,8 @@ def analyze(r,d,layout):
         source='云仓资料 / 本地记录'
         if i in r.overrides or value!=baseline[i] or (not layout and r.specs.get(i+1)):
             source='原有人工填写'
+        elif '_excel' in d and i<len(d['_excel']) and d['_excel'][i] is not None and str(value)==str(d['_excel'][i]):
+            source='Excel 原表 · '+label
         elif role in copy and len(copy[role])<=limit:
             value=copy[role]
             source='依据商品描述与规格生成，需核对' if value else '资料不足，请补写'
@@ -277,13 +284,20 @@ def analyze(r,d,layout):
             source='缺少依据，可留空'
         elif role:
             source='原草稿文案，需核对'
-        fields.append(dict(i=i,label=label,value=value,source=source,role=role,limit=limit))
+        field=dict(i=i,label=label,value=value,source=source,role=role,limit=limit)
+        if headers==d.get('_headers') and i<len(d['_excel']):
+            field['original']=d['_excel'][i]
+        fields.append(field)
     images=list(d['_images'])
     for url in re.findall(r'<img[^>]*?src=["\x27]([^"\x27]+)',d.get('description') or '',re.I):
         url=html.unescape(url)
         if url.startswith('https://') and url not in images and (urlsplit(url).hostname or '').endswith(('.gigab2b.cn','.gigab2b.com')):
             images.append(url)
-    return dict(fields=fields,warnings=warnings+d['_notes'],images=images,desc=desc[:15000],chars=chars[:10000])
+    from backend.listing_detail import evidence
+    detail=evidence(d)
+    from backend.listing_assets import audit
+    return dict(assets=audit(d,headers,values),fields=fields,warnings=warnings+d['_notes'],images=images,desc=desc[:15000],chars=chars[:10000],
+                copyEvidence=detail,excel=d.get('_headers')==headers)
 
 
 def register_review(app):
@@ -303,13 +317,30 @@ def register_review(app):
 
     @app.post('/api/sheets/review/model-test')
     def model_test(options:ai.Options):
+        if options.provider=='hybrid':
+            from backend.listing_codex import check
+            check()
+            return {'ok':True}
         ai.cloud(options.model,'Reply only OK','Test connection')
         return {'ok':True}
+
+    with closing(sqlite3.connect(product_sheets.DB)) as db,db:
+        db.execute('CREATE TABLE IF NOT EXISTS listing_copy_history(draft TEXT, layout TEXT, version TEXT)')
 
     @app.post('/api/sheets/review/generate')
     def generate_copy(row:Reviewed,options:ai.Options):
         d,layout=load(row)
-        return ai.generate(options,listing_jobs.enrich(row,analyze(row,d,layout)),d,row.corrections)
+        current=listing_jobs.resolve_agents(row.agents,copy_only=True)
+        report=listing_jobs.enrich(row,analyze(row,d,layout))
+        if report.get('scope'):
+            report['requested_roles']=list(listing_jobs.version_plan(report['fields'],listing_jobs.Scope(**report['scope'])))
+            if not report['requested_roles']:
+                raise HTTPException(422,'本批未选文案列')
+        version=ai.generate(options.model_copy(update=current),report,d,row.corrections)
+        with closing(sqlite3.connect(product_sheets.DB)) as db,db:
+            db.execute('INSERT INTO listing_copy_history VALUES(?,?,?)',
+                       (row.key,row.template_id,json.dumps(version,ensure_ascii=False)))
+        return version
 
     @app.post('/api/sheets/review/identify')
     def recognize(r:Reviewed):
@@ -373,6 +404,9 @@ def register_review(app):
             for f in report['fields']:
                 i=f['i']
                 v=r.corrections.get(i,f['value'])
+                if f.get('skipped') and i not in r.corrections:
+                    values[i]=v
+                    continue
                 if len(str(v or ''))>f['limit'] or (f['role']=='title' and not str(v or '').strip()):
                     raise HTTPException(422,d['sku']+' 请检查 '+f['label'])
                 if normalize(f['label'])=='drainpipe' and d['_category']==VANITY and v not in ('N','Y','N/A'):
@@ -381,6 +415,11 @@ def register_review(app):
                     missing.append(f['role'])
                 values[i]=v
             d['_review_values']=values
+            d['_versions']=list(report.get('versions',[]))
+            with closing(sqlite3.connect(product_sheets.DB)) as db:
+                d['_versions'].extend(json.loads(v) for v, in db.execute(
+                    'SELECT version FROM listing_copy_history WHERE draft=? AND layout=? ORDER BY rowid',
+                    (r.key,r.template_id)))
             d['_notes']=report['warnings']+(['缺少 '+', '.join(missing)] if missing else [])
             d['_missing']=[sum(x.startswith(p) for x in missing) for p in ['h','bullet']]
             r.overrides.update(r.corrections)

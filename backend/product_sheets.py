@@ -44,7 +44,7 @@ class Edit(BaseModel):
     title: str = Field(max_length=120)
     highlights: list[str] = Field(min_length=3, max_length=3)
     summary: str = Field(max_length=4000)
-    bullets: list[str] = Field(min_length=8, max_length=8)
+    bullets: list[str] = Field(min_length=8, max_length=9)
 
 
 def clean(value):
@@ -107,6 +107,9 @@ def draft(p,d):
 
 
 def download(url):
+    if url.startswith('data:image/jpeg;base64,'):
+        import base64
+        return base64.b64decode(url.split(',',1)[1]),'jpeg'
     host = urlsplit(url).hostname or ''
     if not host.endswith(('.gigab2b.cn','.gigab2b.com','.giga-cloud.com')):
         return
@@ -131,7 +134,7 @@ def download(url):
 def row_values(r,d):
     dims = specs(d)
     common = [d.get('mainColor'),d.get('mainMaterial')]
-    copy = [*r.highlights,r.summary,*r.bullets]
+    copy = [*r.highlights,r.summary,*r.bullets[:8]]
     prices = [d['_price'],d['_sale']]
     pack = [None]*5
     if d.get('comboFlag') is False and d.get('lengthUnit')=='in' and d.get('weightUnit')=='lb':
@@ -214,11 +217,26 @@ def custom_values(r,d,layout):
     for k,values in [('highlight',r.highlights),('h',r.highlights),('亮点',r.highlights),
                      ('卖点',r.bullets),('bullet',r.bullets)]:
         aliases.update({k+str(i):v for i,v in enumerate(values,1)})
+    from backend.listing_review import copy_key
+    from backend.listing_excel import UNKNOWN
+    excel=d.get('_excel',[]) if layout['headers']==d.get('_headers') else []
+    assembled=specs(d)
+    aliases.update(zip(('产品长','产品宽','产品高','产品重'),assembled))
+    aliases.update({'color/finish':d.get('mainColor'),'优惠价':d['_sale'],'原产国':d.get('placeOfOrigin') or d.get('countryOfOrigin')})
+    if d.get('comboFlag') is False and d.get('lengthUnit')=='in' and d.get('weightUnit')=='lb':
+        aliases.update({'多包裹?':'否','包裹数量':1})
+        aliases.update(zip(('包裹1长','包裹1宽','包裹1高','包裹1重'),[d.get(k) for k in ('length','width','height','weight')]))
+    roles=dict(title=r.title,summary=r.summary,**{f'h{i}':v for i,v in enumerate(r.highlights,1)},
+               **{f'bullet{i}':v for i,v in enumerate(r.bullets,1)})
     result=[]
     for i,label in enumerate(layout['headers']):
         key=normalize(label)
         matches=source.get(key)
         default=matches.pop(0) if matches else aliases.get(key)
+        if '_excel' in d and copy_key(key):
+            default=roles.get(copy_key(key),'')
+        elif i<len(excel) and excel[i] is not None and str(excel[i]).strip() not in UNKNOWN:
+            default=excel[i]
         result.append(r.overrides.get(i,default) if key else None)
     return result
 
@@ -259,6 +277,8 @@ def build(rows,kind,layout=None):
             output.close()
             raise HTTPException(422,'没有可下载的图片，请检查云仓详情或网络')
     else:
+        from backend.listing_assets import audit, write_audit
+        checks=[]
         wb=Workbook()
         qa=wb.active
         qa.title='复核清单'
@@ -280,10 +300,14 @@ def build(rows,kind,layout=None):
                 ws=wb[name]
                 append(ws,d.get('_review_values') or (custom_values(r,d,layout) if layout else row_values(r,d)))
                 n=ws.max_row
+                headers=layout['headers'] if layout else HEADERS.get(cat,GENERIC)
+                checks.append((d['sku'],audit(d,headers,[c.value for c in ws[n]])))
                 if not layout and cat==VANITY:
                     ws[f'BC{n}'].number_format='0.00%'
                 image_col=next((get_column_letter(i+1) for i,h in enumerate(layout['headers'])
                                 if normalize(h) in ('图片','产品图片','主图','image') and i not in r.overrides),None) if layout else (None if 2 in r.overrides else 'C')
+                if image_col and re.match(r"^=?(?:_xlfn\.)?DISPIMG\(",str(ws[f'{image_col}{n}'].value).lstrip("'"),re.I):
+                    ws[f'{image_col}{n}'].value=None
                 if pic and image_col:
                     with Photo.open(io.BytesIO(pic[0])) as im:
                         im.thumbnail((96,96))
@@ -292,11 +316,22 @@ def build(rows,kind,layout=None):
                         buf.seek(0)
                         ws.add_image(Image(buf),f'{image_col}{n}')
                 append(qa,[d['sku'],d['_original'],'不嵌入' if not image_col else ('已嵌入' if pic else '缺图'),' / '.join(d['_notes']),
-                           *d.get('_missing',[r.highlights.count(''),r.bullets.count('')]),'GIGA detailInfo + 本地价格' if d.get('productName') else '收藏夹',
+                           *d.get('_missing',[r.highlights.count(''),r.bullets.count('')]),'Excel 导入' if '_excel' in d else 'GIGA detailInfo + 本地价格' if d.get('productName') else '收藏夹',
                            d['_time'],d['_updated'],json.dumps(d.get('attributes',{}),ensure_ascii=False),
                            '\n'.join(d.get('characteristics') or []), ', '.join(str(k+1) for k in r.overrides)])
+        if any(d.get('_versions') for _,d in rows):
+            from backend.listing_copy_ai import ROLES
+            comparison=wb.create_sheet('文案对照')
+            append(comparison,['SKU','版本','模型','详情来源','资料时间','规则版本','待核对','上架标题','Highlight 1','Highlight 2','Highlight 3','总卖点',*[f'卖点{i}' for i in range(1,10)]])
+            for _,d in rows:
+                for v in d.get('_versions',[]):
+                    append(comparison,[d['sku'],v.get('variant'),v.get('model'),v.get('origin'),v.get('time'),v.get('skill'),
+                                       ' / '.join(k+' '+msg for k,msg in v['issues'].items()),
+                                       *[v['values'].get(k) for k in ROLES+['bullet9']]])
+        summary,links=write_audit(wb,checks,append)
         for ws in wb:
-            head=layout['header_row'] if layout and ws!=qa else 1
+            ws.sheet_view.showGridLines=True
+            head=layout['header_row'] if layout and ws.title==layout['sheet'] else 1
             ws.freeze_panes=f'B{head+1}'
             ws.auto_filter.ref=f'A{head}:{get_column_letter(ws.max_column)}{ws.max_row}'
             for cell in ws[head]:
@@ -305,7 +340,21 @@ def build(rows,kind,layout=None):
                 ws.column_dimensions[get_column_letter(cell.column)].width=45 if re.search('标题|Name|卖|复核|GIGA |^H|^总',str(cell.value)) else 21
             for i in range(head,ws.max_row+1):
                 ws.row_dimensions[i].height=42 if i==head else 100
+        for col in 'FGHI':
+            summary.column_dimensions[col].width=44
+        links.column_dimensions['D'].width=64
+        links.column_dimensions['C'].width=40
         wb.save(output)
+        # Validate the serialized workbook, including SKU association and link targets.
+        output.seek(0)
+        with closing(load_workbook(output,keep_links=False)) as saved:
+            actual=[r[0] for r in saved[summary.title].iter_rows(min_row=2,values_only=True)]
+            expected=[(sku,e['label'],link) for sku,entries in checks for e in entries for _,link in e['links']]
+            targets=[(r[0].value,r[1].value,r[3].hyperlink.target if r[3].hyperlink else None)
+                     for r in saved[links.title].iter_rows(min_row=2)]
+            if actual!=[sku for sku,_ in checks] or targets!=expected:
+                output.close()
+                raise HTTPException(422,'素材核验回读失败，请检查 SKU 和链接')
     output.seek(0)
     def stream():
         with output:
@@ -350,25 +399,25 @@ def register(app,db,Product,giga_post):
         products={p.sku:p for p in s.query(Product).filter(Product.sku.in_(skus))}
         if len({p.category for p in products.values()})>1:
             raise HTTPException(422,'一次只能导入同一类目的商品，请按类目分批导入')
-        try:
-            data=giga_post('/buyer/product/detailInfo/v1',{'skus':list(products)}) if products else []
-            details={x['sku']:x for x in (data if isinstance(data,list) else data.get('records',[]))}
-        except HTTPException:
-            details={}
+        from backend.listing_detail import fetch
+        details,warning=fetch(giga_post,list(products))
         items=[]
         with closing(sqlite3.connect(DB)) as conn, conn:
             conn.execute('CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, source TEXT)')
             for sku in skus:
                 if sku not in products:
                     continue
-                d=details.get(sku,{})
+                d=details.get(sku.upper(),{})
                 item=draft(products[sku],d)
                 items.append(item)
                 source=dict(d,sku=sku,_category=item['category'],_seller=item['seller'],_images=item['images'],
                             _original=item['original'],_price=item['price'],_sale=item['sale'],_notes=item['notes'],
                             _time=item['generated'],_updated=item['updated'])
                 conn.execute('INSERT INTO drafts VALUES (?,?)',(item['key'],json.dumps(source)))
-        return {'items':items,'missing':[x for x in skus if x not in products]}
+        return {'items':items,'warning':warning,'missing':[x for x in skus if x not in products]}
+
+    from backend import listing_excel
+    listing_excel.register(app,db,Product,giga_post,load)
 
     @app.post('/api/sheets/{kind}')
     def export(kind:str,edits:list[Edit]):

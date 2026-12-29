@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { ref, watch, computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Picture, Plus } from '@element-plus/icons-vue'
 import { post } from '../sheetsApi'
 import { api } from '../api'
+import ListingAgents from './ListingAgents.vue'
+import ListingExcel from './ListingExcel.vue'
+import ListingScope from './ListingScope.vue'
 import ListingReview from './ListingReview.vue'
 const audit=ref<InstanceType<typeof ListingReview>>()
 import ProductThumbnail from './ProductThumbnail.vue'
@@ -23,23 +26,38 @@ const loading = ref(false), busy = ref(''), paste = ref(false), codes = ref(''),
 const current = ref<any>(), drawer = ref(false)
 type Layout={id:string,name:string,category:string,headers:string[],sheet:string,header_row:number}
 const layouts=ref<Layout[]>([])
-const group=ref<string>(drafts.value[0]?.category||'')
-const groups=computed(()=>Array.from(new Set<string>(drafts.value.map(r=>r.category))))
-const visible=computed(()=>drafts.value.filter(r=>r.category===group.value))
+const projectKey=(r:any):string=>r?.projectId||r?.category||''
+const project=ref(projectKey(drafts.value[0]))
+const projects=computed(()=>{
+ const map=new Map<string,any[]>()
+ for(const item of drafts.value){
+  const id=projectKey(item)
+  if(!map.has(id))map.set(id,[])
+  map.get(id)!.push(item)
+ }
+ return [...map].map(([id,items])=>{
+  const first=items[0]
+  const title=first.projectName||first.category.replace(/^Excel · /,'').replace(/ · [0-9a-f]{8}$/,'')
+  return {id,items,title,category:first.category,created:first.generated?.replace('T',' ')||''}
+ })
+})
+const activeProject=computed(()=>projects.value.find(t=>t.id===project.value))
+const visible=computed(()=>activeProject.value?.items||[])
+const group=computed<string>(()=>activeProject.value?.category||'')
 const targets=computed(()=>selected.value.length?selected.value:visible.value)
 const choices=ref<Record<string,string>>(JSON.parse(localStorage.getItem(storage+'.choices')||'{}'))
 const available=computed(()=>layouts.value.filter(t=>t.category===group.value))
-const layout=computed(()=>available.value.find(t=>t.id===choices.value[group.value]))
+const layout=computed(()=>available.value.find(t=>t.id===choices.value[project.value]))
 const importing=ref(false), file=ref<File>(), reading=ref(false), previewError=ref('')
 const headers=ref<string[]>([]), sheets=ref<string[]>([]), sheet=ref(''), headerRow=ref(1), name=ref('')
 const defaults=ref<any[]>([]), fetching=ref(false), filter=ref('')
 const fieldList=computed(()=>(layout.value?.headers||[]).map((label,i)=>({label,i})).filter(f=>f.label.trim()&&f.label.toLowerCase().includes(filter.value.trim().toLowerCase())))
 function column(i:number):string{return (i>=26?column(Math.floor(i/26)-1):'')+String.fromCharCode(65+i%26)}
 function choose(id:string){
-  choices.value[group.value]=id
+  choices.value[project.value]=id
   localStorage.setItem(storage+'.choices',JSON.stringify(choices.value))
 }
-watch(group,()=>{selected.value=[]},{flush:'sync'})
+watch(project,()=>{selected.value=[]},{flush:'sync'})
 watch(review,()=>{selected.value=[];chosen.value=[]})
 function openImport(){
   file.value=undefined;headers.value=[];sheets.value=[];sheet.value='';name.value=''
@@ -77,7 +95,7 @@ async function storeLayout(){
 function payload(r:any){
   const {key,title,highlights,summary,bullets,specs}=r
   const id=layout.value?.id||''
-  return {key,title,highlights,summary,bullets,specs,template_id:id,overrides:r.custom?.[id]||{}}
+  return {key,title,highlights,summary,bullets,specs,agents:agents.value,template_id:id,overrides:r.custom?.[id]||{}}
 }
 let requestId=0
 watch([layout,current,drawer],async()=>{
@@ -114,61 +132,124 @@ async function search(n=1){
   finally { if(id===seq)loading.value=false }
 }
 onMounted(()=>search())
-const progress=ref<Record<string,{status:string,step:string}>>({})
+const progress=ref<Record<string,{status:string,step:string,reader?:string,writer?:string}>>({})
 const ready=computed(()=>targets.value.filter(r=>progress.value[r.key]?.status==='完成'))
 const pending=computed(()=>targets.value.filter(r=>['未生成','失败','已暂停'].includes(progress.value[r.key]?.status||'未生成')))
 const queued=computed(()=>targets.value.filter(r=>progress.value[r.key]?.status==='排队中'))
 const running=computed(()=>visible.value.find(r=>progress.value[r.key]?.status==='处理中'))
-const aiName=ref('读取中')
+const reader=ref('local'),writer=ref('hybrid'),model=ref(''),configured=ref(false),agentsReady=ref(false)
+const names:Record<string,string>={local:'Qwen 4B',codex:'Codex',hybrid:'Qwen + Codex',openai:'OpenAI'}
+const agents=computed(()=>({reader:reader.value,writer:writer.value}))
+const aiName=computed(()=>names[reader.value]+' 读取 · '+names[writer.value]+' 生成')
+const agentKey=storage+'.agents'
+watch(agents,value=>{if(agentsReady.value)localStorage.setItem(agentKey,JSON.stringify(value))},{flush:'sync'})
 let timer:number|undefined,revision=0
-async function refreshJobs(pause=false){
+function layoutId(id:string){
+ const choice=choices.value[id]
+ return choice&&choice!=='builtin'?choice:''
+}
+const boards=computed(()=>projects.value.map(table=>{
+ const count=(...states:string[])=>table.items.filter(r=>states.includes(progress.value[r.key]?.status)).length
+ return {...table,done:count('完成'),active:count('排队中','处理中'),paused:count('已暂停'),failed:count('失败')}
+}))
+const activeCount=computed(()=>boards.value.find(b=>b.id===project.value)?.active||0)
+async function refreshJobs(){
  const n=++revision
- const keys=visible.value.map(r=>r.key)
- if(!keys.length){progress.value={};return}
+ const missing=new Map(drafts.value.filter(r=>!r.images?.length).map(r=>[r.key,r] as const))
+ const byLayout=new Map<string,string[]>()
+ for(const t of projects.value){
+  const id=layoutId(t.id)
+  if(!byLayout.has(id))byLayout.set(id,[])
+  byLayout.get(id)!.push(...t.items.map(r=>r.key))
+ }
  try{
-  const {data}=await post('review/progress'+(pause?'?pause=true':''),{keys:pause?queued.value.map(r=>r.key):keys,template_id:layout.value?.id||''})
-  if(pause){await refreshJobs();return}
-  if(n===revision)progress.value=data
+  const next:typeof progress.value={}
+  await Promise.all([...byLayout].map(async ([template_id,keys])=>{
+   for(let i=0;i<keys.length;i+=5000){
+    const batchKeys=keys.slice(i,i+5000)
+    const missing_images=batchKeys.filter(key=>missing.has(key)).slice(0,200)
+    const {data}=await post('review/progress',{keys:batchKeys,template_id,missing_images})
+    for(const key of missing_images){
+     const row=missing.get(key)
+     if(row && data[key]?.thumbnail && !row.images?.length)row.images=[data[key].thumbnail]
+    }
+    Object.assign(next,data)
+   }
+  }))
+  if(n===revision)progress.value=next
  }catch{warning.value='暂时无法获取 AI 任务进度，请检查产品表服务。'}
 }
-async function enqueue(items:any[]){
+const builtinHeaders=ref<Record<string,string[]>>({}),generic=ref<string[]>([])
+const activeHeaders=computed(()=>layout.value?.headers||builtinHeaders.value[group.value]||generic.value)
+const scopeDialog=ref(false),batch=ref<any[]>([]),scope=ref<any>(),initialScope=ref<any>()
+const adjustable=computed(()=>[...pending.value,...queued.value])
+function configure(items:any[]){
+ if(!items.length)return
+ if(!activeHeaders.value.length)return ElMessage.error('无法读取模板列，请刷新后重试')
+ batch.value=items.slice()
+ initialScope.value=items[0]?.generationScopes?.[layout.value?.id||'builtin']
+ scope.value=undefined
+ scopeDialog.value=true
+}
+async function enqueue(items:any[],settings:any){
+ scopeDialog.value=false
  if(!items.length)return
  busy.value='queue'
  try{
   const id=layout.value?.id||'builtin'
-  const rows=items.map(item=>({...payload(item),corrections:item.reviewChanges?.[id]||{}}))
-  await post('review/queue',rows)
-  ElMessage.success('已提交 '+items.length+' 件商品，完成后可逐件审核')
+  const rows=items.map(item=>({...payload(item),scope:settings,corrections:item.reviewChanges?.[id]||{}}))
+  const {data}=await post('review/queue',rows)
+  for(const item of drafts.value.filter(r=>data.submitted.includes(r.key))){item.generationScopes??={};item.generationScopes[id]=settings}
+  ElMessage.success('已提交 '+data.count+' 件商品，完成后可逐件审核')
   await refreshJobs()
  }catch(e:any){warning.value=typeof e.response?.data?.detail==='string'?e.response.data.detail:'提交失败，草稿已保留，请重试生成。'}
  finally{busy.value=''}
 }
-watch([group,layout,review],()=>{progress.value={};void refreshJobs()})
+watch([project,layout,review],()=>{void refreshJobs()})
 onMounted(async()=>{
  timer=window.setInterval(()=>{if(review.value)void refreshJobs()},4000)
  await refreshJobs()
- try{const {data}=await post('review/settings',{});aiName.value=data.provider==='local'?'本机 Qwen 4B':'OpenAI · '+data.model+'（按量计费）'}catch{aiName.value='模型未连接'}
+ try{
+  const {data}=await post('review/settings',{})
+  builtinHeaders.value=data.headers;generic.value=data.generic
+  configured.value=data.configured;model.value=data.model
+  const saved=JSON.parse(localStorage.getItem(agentKey)||'{}')
+  const choices=['local','codex',...(configured.value?['openai']:[])]
+  reader.value=choices.includes(saved.reader)?saved.reader:data.provider==='openai'&&configured.value?'openai':'local'
+  writer.value=[...choices,'hybrid'].includes(saved.writer)?saved.writer:data.provider
+  agentsReady.value=!!data.agent_selection
+ }catch{warning.value='无法读取 Agent 配置，请刷新后重试'}
 })
 onUnmounted(()=>window.clearInterval(timer))
 function auditRows(items:any[]){
  if(items.length)audit.value?.start(items,layout.value?.name||template(group.value))
 }
+async function imported(data:any){
+  warning.value=[data.warning,data.missing?.length?'收藏夹未找到 '+data.missing.join('、'):''].filter(Boolean).join('。')
+  if(!data.items.length)return
+  const id=data.items[0].key
+  const title=(data.layout?.sheet||data.items[0].category)+' · '+new Date().toLocaleString('zh-CN',{hour12:false})
+  for(const row of data.items){row.projectId=id;row.projectName=title}
+  drafts.value.unshift(...data.items)
+  project.value=id
+  if(data.layout){
+    layouts.value.push(data.layout)
+    choose(data.layout.id)
+  }
+  review.value=true
+  chosen.value=[]
+  if(data.layout&&data.scope)await enqueue(data.items,data.scope)
+  else configure(data.items)
+}
 async function generate(list:string[]){
-  const ids=[...new Set(list.filter(s=>s&&!exists({sku:s})))]
-  if(!ids.length)return ElMessage.info('请添加尚未导入的 SKU')
+  const ids=[...new Set(list.filter(Boolean))]
+  if(!ids.length)return ElMessage.info('请添加 SKU')
   if(ids.length>200)return ElMessage.warning('每次最多导入 200 个 SKU')
   busy.value='import'
   warning.value=''
   try{
     const {data}=await post('import',{skus:ids})
-    if(data.missing.length)warning.value='收藏夹未找到 '+data.missing.join('、')
-    if(data.items.length){
-      group.value=data.items[0].category
-      drafts.value.unshift(...data.items)
-      review.value=true
-      chosen.value=[]
-      await enqueue(data.items)
-    }
+    await imported(data)
     paste.value=false
     codes.value=data.missing.join('\n')
   }catch(e:any){ElMessage.error(e.response?.data?.detail||'生成失败，请检查产品表服务')}
@@ -190,7 +271,7 @@ async function save(kind:string){
     ElMessage.error(typeof detail==='string'?detail:'导出失败，请检查文案长度和服务连接')
   }finally{busy.value=''}
 }
-function edit(r:any){group.value=r.category;r.specs??={};current.value=r;drawer.value=true}
+function edit(r:any){project.value=projectKey(r);r.specs??={};current.value=r;drawer.value=true}
 function optimize(){
   const r=current.value
   const tidy=(s:string)=>s.replace(/\s+/g,' ').replace(/\s+([,.;])/g,'$1').trim()
@@ -198,26 +279,64 @@ function optimize(){
   r.title=tidy(r.title).replace(/\b(bathroom vanity|shower door),?\s+\1\b/ig,'$1')
   r.summary=tidy(r.summary)
   r.highlights=unique([...r.highlights,...r.facts.filter((f:string)=>f.length<=62)]).concat(['','','']).slice(0,3)
-  r.bullets=unique([...r.bullets,...r.facts.filter((f:string)=>f.length<=r.limit)]).concat(Array(8).fill('')).slice(0,8)
+  r.bullets=unique([...r.bullets,...r.facts.filter((f:string)=>f.length<=r.limit)]).concat(Array(r.bullets.length).fill('')).slice(0,r.bullets.length)
   ElMessage.success('已整理标点、删除重复项，并用已有规格补空')
 }
-function removeRows(){
-  drafts.value=drafts.value.filter(r=>!selected.value.includes(r))
-  selected.value=[]
-  if(!visible.value.length)group.value=groups.value[0]||''
-  if(!drafts.value.length)review.value=false
+async function control(action:'pause'|'resume'|'delete',rows:any[],whole=false){
+ if(!rows.length||busy.value)return
+ const items=rows.slice(),id=projectKey(items[0])
+ const keys=items.map(r=>r.key)
+ const target=whole?'整张表「'+projects.value.find(t=>t.id===id)?.title+'」':items.length===1?items[0].sku:items.length+' 行'
+ if(action==='delete'){
+  try{await ElMessageBox.confirm('删除'+target+'的任务、草稿和审核修改？此操作不可撤销，云仓商品不受影响。','删除确认',{type:'warning',confirmButtonText:'删除',cancelButtonText:'取消'})}
+  catch{return}
+ }
+ busy.value=action
+ try{
+  await post('review/control',{keys,template_id:layoutId(id),action})
+  if(action==='delete'){
+   const removed=new Set(keys)
+   drafts.value=drafts.value.filter(r=>!removed.has(r.key))
+   selected.value=selected.value.filter(r=>!removed.has(r.key))
+   if(!projects.value.some(t=>t.id===id)){
+    delete choices.value[id]
+    localStorage.setItem(storage+'.choices',JSON.stringify(choices.value))
+    if(project.value===id)project.value=projects.value[0]?.id||''
+   }
+  }
+  await refreshJobs()
+  ElMessage.success(({pause:'已暂停',resume:'已重新排队',delete:'已删除'})[action]+' · '+target)
+ }catch(e:any){ElMessage.error(e.response?.data?.detail||'操作失败，请刷新后重试')}
+ finally{busy.value=''}
+}
+async function rename(table:any){
+ try{
+  const {value}=await ElMessageBox.prompt('输入产品表名称','重命名',{inputValue:table.title,inputPattern:/^.{1,60}$/,inputErrorMessage:'请输入 1–60 个字符'})
+  if(value.trim())for(const r of table.items)r.projectName=value.trim()
+ }catch{}
 }
 </script>
 <template>
   <div class="sheets">
+    <el-dialog v-model="scopeDialog" title="选择制作列和文案版本" width="min(760px,94vw)" top="7vh" append-to-body destroy-on-close>
+      <div>{{batch.length}} 个 SKU · {{layout?.name||template(group)}}</div>
+      <ListingAgents v-model:reader="reader" v-model:writer="writer" :model="model" :configured="configured" :disabled="!!busy||!agentsReady"/>
+      <ListingScope v-if="scopeDialog" :headers="activeHeaders" :initial="initialScope" @change="scope=$event"/>
+      <template #footer>
+       <el-button @click="scopeDialog=false">取消</el-button>
+       <el-button type="primary" :disabled="!scope?.columns.length||!!busy||!agentsReady" @click="enqueue(batch,scope)">确认并生成 ({{batch.length}})</el-button>
+      </template>
+    </el-dialog>
     <div class="bar tabs">
       <button :class="{active:!review}" @click="review=false">云仓选品</button>
-      <button :class="{active:review}" @click="review=true">产品表草稿 <b>{{drafts.length}}</b></button>
+      <button :class="{active:review}" @click="review=true">产品表草稿 <b>{{projects.length}} 张</b></button>
       <span class="grow"/>
+      <ListingExcel :model="aiName" :disabled="!!busy||!agentsReady" @imported="imported"><ListingAgents v-model:reader="reader" v-model:writer="writer" :model="model" :configured="configured" :disabled="!!busy||!agentsReady"/></ListingExcel>
       <el-button :icon="Plus" @click="paste=true">批量粘贴 SKU</el-button>
     </div>
     <el-alert v-if="warning" type="warning" :title="warning" @close="warning=''"/>
-    <p>平台模型 · {{aiName}}　导入后按本类目已选模板自动读图、识别字段并生成 A / B 文案。可在「设置」切换模型。</p>
+    <ListingAgents v-model:reader="reader" v-model:writer="writer" :model="model" :configured="configured" :disabled="!!busy||!agentsReady"/>
+    <p>仅对新提交的任务生效。读取 Agent 从商品详情和图片识别文字中补充缺失规格，文案 Agent 按商品详情和整合版 Skill 生成文案。</p>
     <template v-if="!review">
       <div class="bar">
         <el-select v-model="category" filterable clearable placeholder="全部类目" style="width:215px" @change="search()">
@@ -228,65 +347,89 @@ function removeRows(){
         <el-button type="primary" :loading="busy==='import'" :disabled="!chosen.length" @click="generate(chosen.map(r=>r.sku))">导入并生成 ({{chosen.length}})</el-button>
       </div>
       <el-table v-loading="loading" :data="products" row-key="sku" @selection-change="chosen=$event">
-        <el-table-column type="selection" reserve-selection :selectable="(r:any)=>!exists(r)&&(!chosen.length||chosen[0].category===r.category)" width="44"/>
+        <el-table-column type="selection" reserve-selection :selectable="(r:any)=>!chosen.length||chosen[0].category===r.category" width="44"/>
         <el-table-column label="云仓商品" min-width="310"><template #default="{row:r}">
           <div class="prod"><ProductThumbnail :src="r.image_url"/><div><strong>{{r.sku}}</strong> <el-tag v-if="exists(r)" size="small">已导入</el-tag><div class="desc" :title="r.name">{{r.name}}</div></div></div>
         </template></el-table-column>
         <el-table-column label="资料表模板" width="140"><template #default="{row:r}">{{template(r.category)}}</template></el-table-column>
         <el-table-column label="库存" prop="stock" width="76"/>
         <el-table-column label="单价 ($)" width="92"><template #default="{row:r}">{{r.discounted_price??r.price??'—'}}</template></el-table-column>
-        <el-table-column width="90"><template #default="{row:r}"><el-button link type="primary" :disabled="!!busy" @click="exists(r)?edit(drafts.find(x=>x.sku===r.sku)):generate([r.sku])">{{exists(r)?'编辑':'生成草稿'}}</el-button></template></el-table-column>
+        <el-table-column width="90"><template #default="{row:r}"><el-button link type="primary" :disabled="!!busy" @click="generate([r.sku])">{{exists(r)?'另建表':'生成草稿'}}</el-button></template></el-table-column>
       </el-table>
       <el-pagination background layout="total,prev,pager,next" :total="total" :page-size="20" :current-page="page" @current-change="search"/>
     </template>
     <template v-else>
-      <div v-if="groups.length" class="scopebar">
-        <div><small>产品类目 · 每次仅处理同类商品</small>
-          <el-select v-model="group" :disabled="!!busy" filterable>
-            <el-option v-for="g in groups" :key="g" :label="g+' ('+drafts.filter(r=>r.category===g).length+')'" :value="g"/>
-          </el-select>
+      <div class="bar overview">
+        <b>产品表任务</b><span class="grow">{{projects.length}} 张表 · {{drafts.length}} 个 SKU</span>
+        <el-button type="primary" :icon="Plus" @click="review=false">新建产品表</el-button>
+      </div>
+      <div class="boards">
+       <article v-for="t in boards" :key="t.id" :class="{picked:project===t.id}">
+        <button class="pick" :disabled="!!busy" @click="project=t.id">
+         <strong :title="t.title">{{t.title}}</strong>
+         <small>{{t.category.startsWith('Excel · ')?'原表模板':t.category}} · {{t.items.length}} 个 SKU</small>
+         <el-progress :stroke-width="6" :show-text="false" :percentage="Math.floor(100*t.done/t.items.length)"/>
+         <span>完成 {{t.done}} / {{t.items.length}}　<span v-if="t.active">进行中 {{t.active}}</span> <span v-if="t.paused">暂停 {{t.paused}}</span> <em v-if="t.failed">失败 {{t.failed}}</em></span>
+        </button>
+        <div class="tools">
+          <el-button link type="primary" :disabled="!!busy" @click="project=t.id">{{project===t.id?'当前表':'查看'}}</el-button>
+          <el-button link :disabled="!!busy" @click="rename(t)">改名</el-button>
+          <el-button v-if="t.active" link type="warning" :disabled="!!busy" @click="control('pause',t.items,true)">暂停整表</el-button>
+          <el-button v-if="t.paused" link type="primary" :disabled="!!busy" @click="control('resume',t.items,true)">继续整表</el-button>
+          <el-button link type="danger" :disabled="!!busy" @click="control('delete',t.items,true)">删除</el-button>
         </div>
-        <div><small>本类目使用的产品表模板</small>
-          <el-select :model-value="layout?.id||'builtin'" @change="choose" :disabled="!!busy">
+       </article>
+      </div>
+      <div v-if="activeProject" class="scopebar">
+        <div><small>当前产品表</small><b>{{activeProject.title}}</b></div>
+        <div><small>当前表模板</small>
+          <el-select :model-value="layout?.id||'builtin'" @change="choose" :disabled="!!busy||!!activeCount">
             <el-option value="builtin" :label="'默认 · '+template(group)"/>
             <el-option v-for="t in available" :key="t.id" :label="t.name+' · '+t.headers.length+' 列'" :value="t.id"/>
           </el-select>
         </div>
-        <el-button :icon="Plus" type="primary" plain @click="openImport">导入模板</el-button>
+        <el-button :icon="Plus" type="primary" plain :disabled="!!busy||!!activeCount" @click="openImport">导入模板</el-button>
       </div>
       <div class="pipeline" v-if="targets.length">
         <div class="bar">
           <b>AI 生成进度　{{ready.length}} / {{targets.length}}</b>
-          <span class="grow">{{running?running.sku+' · '+progress[running.key]?.step:queued.length?'等待处理':pending.length?'旧草稿或更换模板后可补生成':'已完成，等待人工审核'}}</span>
-          <el-button v-if="queued.length" :disabled="!!busy" @click="refreshJobs(true)">暂停排队 ({{queued.length}})</el-button>
-          <el-button v-if="pending.length" :disabled="!!busy" @click="enqueue(pending)">生成待处理项 ({{pending.length}})</el-button>
+          <span class="grow">{{running?running.sku+' · '+progress[running.key]?.step:queued.length?'等待处理':pending.length?'选择制作列和版本后开始生成':'已完成，等待人工审核'}}</span>
+          <el-button v-if="queued.length" :disabled="!!busy" @click="control('pause',queued)">暂停排队 ({{queued.length}})</el-button>
+          <el-button v-if="adjustable.length" :disabled="!!busy" @click="configure(adjustable)">Agent、列与版本 ({{adjustable.length}})</el-button>
         </div>
         <el-progress :percentage="Math.floor(ready.length/targets.length*100)" :show-text="false"/>
       </div>
       <div class="bar">
         <span class="grow">{{selected.length?'已选':'全部'}} {{targets.length}} 个 SKU · 浏览器本地保存</span>
-        <el-popconfirm title="移除选中的草稿和修改？" @confirm="removeRows"><template #reference><el-button text :disabled="!selected.length||!!busy||!!queued.length||targets.some(x=>progress[x.key]?.status==='处理中')">移除</el-button></template></el-popconfirm>
+        <template v-if="selected.length">
+         <el-button v-if="selected.some(r=>['排队中','处理中'].includes(progress[r.key]?.status||''))" :disabled="!!busy" @click="control('pause',selected)">暂停所选</el-button>
+         <el-button v-if="selected.some(r=>progress[r.key]?.status==='已暂停')" :disabled="!!busy" @click="control('resume',selected)">继续所选</el-button>
+         <el-button text type="danger" :disabled="!!busy" @click="control('delete',selected)">删除所选</el-button>
+        </template>
         <el-button :icon="Picture" :loading="busy==='images'" :disabled="!!busy||!targets.length" @click="save('images')">下载图包</el-button>
         <el-button type="primary" :disabled="!!busy||!ready.length" @click="auditRows(ready)">审核已生成 ({{ready.length}})</el-button>
       </div>
-      <el-table :key="group" :data="visible" row-key="key" @selection-change="selected=$event">
+      <el-table :key="project" :data="visible" row-key="key" @selection-change="selected=$event">
         <el-table-column type="selection" width="44"/>
         <el-table-column label="SKU / 英文上架标题" min-width="300"><template #default="{row:r}">
           <div class="prod"><ProductThumbnail :src="r.images[0]"/><div><strong>{{r.sku}}</strong><div class="desc">{{r.title}}</div></div></div>
         </template></el-table-column>
-        <el-table-column label="模板 / 图库" width="142"><template #default="{row:r}">{{layout?.name||template(r.category)}}<br>{{r.images.length}} 张</template></el-table-column>
         <el-table-column label="AI 处理状态" width="175"><template #default="{row:r}">
           <el-tag :type="progress[r.key]?.status==='完成'?'success':progress[r.key]?.status==='失败'?'danger':'info'">{{progress[r.key]?.status||'未生成'}}</el-tag>
+          <div v-if="progress[r.key]?.reader" class="step">读 {{names[progress[r.key]!.reader!]}} · 写 {{names[progress[r.key]!.writer!]}}</div>
           <div class="step">{{progress[r.key]?.step}}</div>
         </template></el-table-column>
-        <el-table-column width="120" label="操作"><template #default="{row:r}">
+        <el-table-column width="220" label="操作" fixed="right"><template #default="{row:r}">
           <el-button v-if="progress[r.key]?.status==='完成'" link type="primary" @click="auditRows([r])">审核</el-button>
-          <el-button v-else-if="!['处理中','排队中'].includes(progress[r.key]?.status||'')" link type="primary" :disabled="!!busy" @click="enqueue([r])">生成</el-button>
+          <el-button v-else-if="['处理中','排队中'].includes(progress[r.key]?.status||'')" link type="warning" :disabled="!!busy" @click="control('pause',[r])">暂停</el-button>
+          <el-button v-else-if="progress[r.key]?.status==='已暂停'" link type="primary" :disabled="!!busy" @click="control('resume',[r])">继续</el-button>
+          <el-button v-else link type="primary" :disabled="!!busy" @click="configure([r])">生成</el-button>
           <el-button link @click="edit(r)">原稿</el-button>
+          <el-button link type="danger" :disabled="!!busy" @click="control('delete',[r])">删除</el-button>
         </template></el-table-column>
         <template #empty><el-button link type="primary" @click="review=false">从云仓选择商品</el-button></template>
       </el-table>
-      <p>价格取自本地库存记录。图包按 SKU 保存 API 图库原图及下载清单，不含 RR 专属素材。点击「审核已生成」逐件查看最终列值，审核修改优先于原草稿。</p>
+      <p>每份产品表按 SKU 检查 RP 素材、说明书和证书链接，结果见「素材核验」与「素材链接」。价格取自本地库存记录。图包按 SKU 保存 API 图库原图及下载清单，不含 RR 专属素材。点击「审核已生成」逐件查看最终列值，审核修改优先于原草稿。</p>
     </template>
     <el-dialog v-model="paste" width="490px" title="从 GIGA 收藏夹批量导入">
       <el-input type="textarea" :rows="8" placeholder="输入 SKU，以换行、逗号或空格分隔，最多 200 条。已导入的草稿会保留。" v-model="codes"/>
@@ -351,6 +494,19 @@ function removeRows(){
   </div>
 </template>
 <style scoped>
+.overview span{font-size:13px;color:#687d97}
+.boards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:12px;max-height:385px;overflow:auto}
+.boards article{min-width:0;border:1px solid #dce4ef;border-radius:10px;padding:14px;background:white}
+.boards .picked{background:#f5f8ff;border-color:#5376f5;box-shadow:inset 0 0 0 1px #5376f5}
+.pick{cursor:pointer;display:grid;gap:9px;text-align:left;width:100%;background:none;border:0;padding:0;color:#253d5f;font:inherit;grid-template-columns:minmax(0,1fr)}
+.pick strong{white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:14px}
+.pick small,.pick span{font-size:12px;color:#59708b}
+.pick em{font-style:normal;color:#be4b37}
+.tools{display:flex;align-items:center;gap:12px;margin-top:12px;padding-top:10px;border-top:1px solid #e1e8f2;flex-wrap:wrap}
+.tools .el-button{margin:0;font-size:13px}
+.tools .el-button:last-child{margin-left:auto}
+.scopebar b{overflow-wrap:anywhere}
+
 .pipeline{padding:0 14px 14px;background:#f6f9ff;border-radius:9px;margin-top:12px}.step{font-size:12px;line-height:18px;margin-top:4px;color:#67778c}
 .scopebar{display:flex;align-items:end;gap:16px;background:#f5f8fe;padding:16px;border-radius:8px;margin-top:16px;flex-wrap:wrap}
 .scopebar>div{flex:1;min-width:205px}
