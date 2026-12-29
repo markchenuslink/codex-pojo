@@ -110,3 +110,71 @@ class TemplateTest(unittest.TestCase):
         with patch.object(jobs.ai,'local',return_value={'c0':'Shaker|Door Style: Shaker','c1':'Green|Color: Green'}):
             found=jobs.extract(report,{'_original':'Cabinet','_category':'Bath'},Options())
             self.assertEqual(list(found),[0])
+
+    def test_pause_and_resume_while_old_result_is_in_flight(self):
+        from threading import Event
+        from backend import listing_jobs as jobs
+        from backend.listing_review import Reviewed
+        started,release=Event(),Event()
+        calls=[]
+        def run(row,*args):
+            calls.append(row.key)
+            if len(calls)==1:
+                started.set()
+                release.wait(4)
+            return dict(sequence=len(calls))
+        row=Reviewed(**self.edit.model_dump())
+        control=self.routes['control']
+        with patch.object(jobs,'run_item',side_effect=run):
+            self.routes['queue']([row])
+            self.assertTrue(started.wait(3))
+            self.routes['queue']([row.model_copy(update={'key':'2'})])
+            control(jobs.Control(keys=['1'],action='pause'))
+            status=self.routes['progress'](jobs.Jobs(keys=['1','2']))
+            self.assertEqual(status['1']['status'],'已暂停')
+            self.assertEqual(status['2']['status'],'排队中')
+            control(jobs.Control(keys=['1'],action='resume'))
+            release.set()
+            jobs.worker.join(5)
+            self.assertEqual(calls.count('1'),2)
+            self.assertEqual(calls.count('2'),1)
+            with closing(jobs.connect()) as db:
+                result=db.execute("SELECT result FROM listing_jobs WHERE draft='1'").fetchone()[0]
+                self.assertNotEqual(json.loads(result)['sequence'],1)
+
+    def test_delete_running_draft_and_history(self):
+        from threading import Event
+        from backend import listing_jobs as jobs
+        from backend.listing_review import Reviewed
+        started,release=Event(),Event()
+        def run(*args):
+            started.set()
+            release.wait(4)
+            return {'old':True}
+        with closing(jobs.connect()) as db,db:
+            db.execute("INSERT INTO listing_copy_history VALUES('1','','{}')")
+        with patch.object(jobs,'run_item',side_effect=run):
+            self.routes['queue']([Reviewed(**self.edit.model_dump())])
+            self.assertTrue(started.wait(3))
+            self.routes['control'](jobs.Control(keys=['1'],action='delete'))
+            release.set()
+            jobs.worker.join(5)
+        with closing(jobs.connect()) as db:
+            self.assertEqual(db.execute('SELECT id FROM drafts').fetchall(),[('2',)])
+            self.assertFalse(db.execute('SELECT * FROM listing_copy_history').fetchall())
+            self.assertFalse(db.execute('SELECT * FROM listing_jobs').fetchall())
+
+    def test_interrupt_local_model_process(self):
+        import sys
+        from backend import listing_runtime as runtime
+        calls=[]
+        def check():
+            calls.append(True)
+            if len(calls)>1:
+                raise runtime.Interrupted()
+        token=runtime.checkpoint.set(check)
+        try:
+            with self.assertRaises(runtime.Interrupted):
+                runtime.run([sys.executable,'-c','import time;time.sleep(8)'],input=b'{}',timeout=4)
+        finally:
+            runtime.checkpoint.reset(token)

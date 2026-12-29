@@ -1,4 +1,4 @@
-"""Single-peer HTTPS acceptance service. No production jobs or product writes."""
+"""Paired HTTPS bridge for HD list jobs and staged results."""
 import hashlib
 import secrets
 import sqlite3
@@ -69,7 +69,7 @@ def create(state, peer):
         if req.client.host != peer or req.method != 'POST':
             return Response(status_code=403)
         length = req.headers.get('content-length','')
-        limit = hd_trials.LIMIT if req.url.path == hd_trials.PATH else 4096
+        limit = hd_trials.LIMIT if req.url.path in (hd_trials.PATH, hd_trials.RESULT) else 4096
         if 'transfer-encoding' in req.headers or not length.isdigit() or len(length)>10 or int(length)>limit:
             return Response(status_code=413)
         if not enabled():

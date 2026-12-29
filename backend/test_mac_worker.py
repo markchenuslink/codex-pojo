@@ -45,7 +45,7 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual((result['outcome'],len(result['partial']['records'])),('受限停止',3))
         self.assertEqual(worker.collect(JOB,Site(deny_at=2,items=0),lambda s:None),'受限停止')
 
-    def test_windows_cools_down_and_stores_partial(self):
+    def test_windows_records_block_and_stores_partial(self):
         folder=Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict('os.environ',{'POJO_NODE_TOKEN':''}))
         with patch.object(team_start,'STATE',folder): cert,key=team_start.certificate('127.0.0.1')
@@ -64,10 +64,10 @@ class WorkerTest(unittest.TestCase):
             file=folder/'partial.json'; file.write_bytes(body)
             run('127.0.0.1',pin,folder,port,bundle=file,key=key,sha256=hashlib.sha256(body).hexdigest())
         data=dict(worker.collect(JOB,Site(deny_at=4),lambda s:None),ref=JOB['ref'])
-        with patch.object(chrome_reader,'cooling',return_value=0),patch.object(chrome_reader,'block') as block,patch.object(pacing,'denied') as denied:
+        with patch.object(chrome_reader,'block') as block,patch.object(pacing,'denied') as denied:
             worker.deliver(data,post,upload)
             worker.deliver(data,post,upload)          # 断线重试不会重复入库
-        block.assert_called_once_with('hd'); denied.assert_called_once_with('hd')
+        block.assert_not_called(); denied.assert_not_called()   # 冷却只归 Mac 本机
         with closing(sqlite3.connect(folder/'bridge.db')) as db:
             self.assertEqual(db.execute('SELECT count(*) FROM trial_items').fetchone()[0],3)
             self.assertEqual(db.execute('SELECT state FROM mac_runs').fetchone()[0],'受限停止')

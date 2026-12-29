@@ -319,20 +319,49 @@ def first_reviews(db,before):
     return first
 
 
-def attempted(db,today):
-    """Products whose detail page was already opened, or tried, today."""
-    tried = set()
-    for raw in db.scalars(select(c.Capture.checkpoint).where(c.Capture.checkpoint.contains('"focus": true'))
-                          .order_by(c.Capture.id.desc()).limit(40)):
+def detail_log(db,today):
+    """Newest status for today and most recent detail attempt for queue rotation."""
+    notes, tried, last = {}, set(), {}
+    records = db.execute(select(c.Capture.checkpoint,c.Capture.status,c.Capture.error).where(
+        c.Capture.checkpoint.contains('"focus"')).order_by(c.Capture.id.desc()))
+    for raw,status,error in records:
         cp = json.loads(raw)
-        if cp.get('day')==today: tried |= set(cp.get('failed',[]))
-    return tried
+        day = cp.get('day')
+        if not cp.get('focus') or not day or day > today: continue
+        failed = set(cp.get('failed',[]))
+        # Older jobs stopped on the first bad product instead of filling failed[].
+        if (status=='已暂停' and cp.get('pending') and
+                '重启后仍未恢复 · 详情缺少有效' in (error or '')):
+            failed.add(cp['pending'][0])
+        for pid in failed.union(cp.get('opened',[])):
+            last[pid] = max(day,last.get(pid,''))
+        if day != today: continue
+        tried.update(failed)
+        for pid,reason in cp.get('detail_notes',{}).items():
+            if reason in ('今日额度不足','今日额度已用完','首次读取失败，额度不足未重试'):
+                reason='待补查'
+            if reason=='等待补查' and status!='运行中':
+                reason='任务暂停，尚未补查'
+            notes.setdefault(pid,reason)
+        for pid in failed:
+            notes.setdefault(pid,'详情读取失败，今日不再重试')
+    return notes,tried,last
+
+
+def rotate_details(entries,last):
+    from backend.funnel import READY
+    def priority(entry):
+        pid = entry['id']
+        days = entry['days']
+        recent = max(last.get(pid,''),str(max(days)) if days else '')
+        return (entry['state'] not in (*READY,None), recent, not entry['manual'], pid)
+    return sorted(entries,key=priority)
 
 
 def plan_details(db,cp):
     """Queue today's detail pages by priority, within the site's adaptive allowance."""
     from backend.hd_selection import product, rules as stored
-    from backend import funnel, pacing
+    from backend import funnel
     plan = get_plan(db)
     rules = stored(plan)
     members = json.loads(plan.members)
@@ -340,7 +369,7 @@ def plan_details(db,cp):
     today = date.today()
     pool = {p:product(p,x) for p,x in latest.items()}
     market = funnel.market_for(list(pool.values()),'hd')
-    tried = attempted(db,cp['day'])
+    _,tried,last = detail_log(db,cp['day'])
     entries,measured = [],0
     for pid in members:
         if pid not in pool: continue
@@ -355,8 +384,14 @@ def plan_details(db,cp):
             state = result['state']
             funnel.remember('hd',CATEGORY,pool[pid],result)
         entries.append(dict(id=pid,manual=members[pid]=='手动',state=state,days=set(days)))
-    ids,waiting,idle = funnel.schedule(entries,today,pacing.status('hd',rules.detail_limit)['left'])
-    cp.update(pending=ids,size=len(ids),skipped=waiting,idle=idle,measured=measured,
+    active = [e for e in entries if e['manual'] or e['state'] is None or e['state'] in funnel.READY]
+    ids = [e['id'] for e in rotate_details(active,last)]
+    idle = len(entries)-len(active)
+    notes = {e['id']:e['state']+'，跳过补查' for e in entries
+             if not e['manual'] and e['state'] is not None and e['state'] not in funnel.READY}
+    notes.update(dict.fromkeys(ids,'等待补查'))
+    cp.update(detail_notes=notes)
+    cp.update(pending=ids,size=len(ids),skipped=0,idle=idle,measured=measured,
               missing=[p for p in members if p not in pool])
 
 
@@ -392,7 +427,7 @@ def admit_hot(db,cp,items):
         cfg.joined = json.dumps(joined)
         db.flush()
         previous = last_hot_count(db,cp['day'])
-        cp.update(count=len(found_all),shrunk=leaders.shrunk(len(found_all),previous),added=len(ready),nosource=len(rest))
+        cp.update(count=len(found_all),shrunk=bool(cp.get('hot_done')) and leaders.shrunk(len(found_all),previous),added=len(ready),nosource=len(rest))
         plan_details(db,cp)
         db.commit()
 
@@ -401,6 +436,11 @@ def late_members(db,plan,now):
     """Products added after today's run. Without this they stay unmeasured until tomorrow."""
     if getattr(late_members,'checked',0)>time.monotonic()-600: return False
     late_members.checked = time.monotonic()
+    # Don't automatically recreate a stopped monitoring job as a late addition.
+    last = db.execute(select(c.Capture.checkpoint,c.Capture.error).where(
+        c.Capture.checkpoint.contains('"focus"')).order_by(c.Capture.id.desc()).limit(1)).first()
+    if last and '访问受限' in (last.error or '') and json.loads(last.checkpoint).get('day') == str(now.date()):
+        return False
     cp = dict(day=str(now.date()))
     plan_details(db,cp)
     return bool(cp['pending'])
@@ -415,9 +455,9 @@ def tick():
         now = datetime.now()
         today = str(now.date())
         due = rules.enabled and now.strftime('%H:%M')>=rules.at
+        if cooling('hd'): return
         late = due and plan.last_day==today and not plan.queued and late_members(db,plan,now)
         if not plan.queued and not (due and (plan.last_day!=today or late)): return
-        if cooling('hd'): return
         if not c.lock.acquire(blocking=False): return
         started = False
         try:
@@ -448,25 +488,42 @@ def tick():
 
 
 def focus_detail(db,row,cp,store,session,tab,item):
+    pid = str(item['product_id'])
+    notes = cp.setdefault('detail_notes',{})
     for attempt in range(2):
+        if pid not in cp.setdefault('opened',[]):
+            cp['opened'].append(pid)
         try:
             detail=c.read_detail(store,session,tab,item)
             if detail and valid(detail) and detail['rating']>0:
                 return detail
             reason='详情缺少有效价格、评分或评论'
+            if detail:
+                checks = [('价格',lambda v:v>0),('评分',lambda v:0<v<=5),
+                          ('评论数',lambda v:v>=0 and float(v).is_integer())]
+                bad = [label for (label,check),key in zip(checks,('price','rating','reviews'))
+                       if not isinstance(detail.get(key),(int,float)) or not check(detail[key])]
+                if bad: reason='、'.join(bad)+'缺失或无效'
         except (ValueError,TimeoutError,c.subprocess.TimeoutExpired) as exc:
-            if c.access_blocked(str(exc)) or '访问受限' in str(exc):
+            if c.access_blocked(str(exc)) or '访问受限' in str(exc) or '验证' in str(exc):
+                notes[pid]='站点受限，已暂停'
+                row.checkpoint=json.dumps(cp)
                 row.status='已暂停'
                 row.error='重点监测 · 访问受限，已保留断点 · '+str(exc)[:240]
                 db.commit()
                 return None
-            if not (c.restartable_page(exc) or c.temporary_failure(exc)): raise
-            reason=str(exc)[:240]
+            if not (isinstance(exc,(TimeoutError,c.subprocess.TimeoutExpired)) or
+                    c.restartable_page(exc) or c.temporary_failure(exc) or
+                    str(exc).startswith('商品详情页面加载失败')): raise
+            reason = '详情加载超时' if isinstance(exc,(TimeoutError,c.subprocess.TimeoutExpired)) else '详情页面加载失败'
         db.refresh(row,['status'])
-        if row.status=='暂停中' or attempt:
+        if row.status=='暂停中':
             row.status='已暂停'
-            row.error='重点监测已暂停' if not attempt else '重点监测 · 重启后仍未恢复 · '+reason
+            row.error='重点监测已暂停'
             db.commit()
+            return None
+        if attempt:
+            notes[pid]=reason+'，重试后仍失败'
             return None
         if isinstance(tab,c.ChromeReader):
             continue
@@ -487,7 +544,17 @@ def collect(db,row,cp,items,store,session,tab):
         cp['plan_pending'] = False
         row.checkpoint = json.dumps(cp)
         db.commit()
+    if isinstance(tab, c.ChromeReader):
+        from backend.chrome_reader import HeadlessFocusReader
+        with HeadlessFocusReader() as reader:
+            return collect_details(db,row,cp,items,store,session,reader)
+    return collect_details(db,row,cp,items,store,session,tab)
+
+
+def collect_details(db,row,cp,items,store,session,tab):
     latest,history = catalog(db)
+    notes = cp.setdefault('detail_notes',{})
+    prior = detail_log(db,str(date.today()))[1]
     while cp['pending']:
         db.refresh(row,['status'])
         if row.status=='暂停中':
@@ -497,14 +564,17 @@ def collect(db,row,cp,items,store,session,tab):
             return
         pid = cp['pending'][0]
         members = json.loads(db.scalar(select(Plan.members).where(Plan.id==1)) or '{}')
-        if pid in members and not history.get(pid,{}).get(date.today(),{}).get('rating'):
+        if pid not in prior and pid in members and not history.get(pid,{}).get(date.today(),{}).get('rating'):
             detail = focus_detail(db,row,cp,store,session,tab,latest[pid]) if pid in latest else None
             if row.status == '已暂停': return
             if detail and valid(detail) and detail['rating']>0:
+                notes[pid]='今日已更新'
                 detail['source_category']=SOURCE
                 items[pid]=detail
                 c.save_page(db,row.id,'focus',detail['url'],1,1,1,[detail])
-            else: cp['failed'].append(pid)
+            else:
+                cp['failed'].append(pid)
+                if pid not in latest: notes[pid]='缺少有效商品链接'
         cp['pending'].pop(0)
         row.checkpoint=json.dumps(cp)
         row.data=json.dumps(list(items.values()),ensure_ascii=False)
@@ -516,8 +586,7 @@ def collect(db,row,cp,items,store,session,tab):
     if 'added' in cp:
         row.error=(f"热款榜单 {len(cp.get('hot_done',[]))} 页 · 读取失败 {len(cp.get('hot_failed',[]))} 页 · 新入围 {cp['added']} 款"
                    f" · 无货源或无利润 {cp['nosource']} 款 · 详情补查 {cp['size']} 款 · 缺测 {len(cp['failed'])+cp['skipped']} 款")
-        if cp['skipped']: row.error+=f" · 其中 {cp['skipped']} 款超出今日额度"
-        if cp['idle']: row.error+=f" · {cp['idle']} 款无货源，不占额度"
+        if cp['idle']: row.error+=f" · {cp['idle']} 款未通过货源或利润筛选"
         if cp.get('shrunk'): row.error+=' · 商品数比上次少三成以上，数据可能不完整'
-    if cp['failed']: row.error+=' · 可重新排队补采'
+    if cp['failed']: row.error+=' · 失败商品今日不再重试'
     db.commit()

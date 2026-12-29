@@ -23,7 +23,7 @@ def bundle(ident, row, api, mode='scheduled'):
 
 
 def deliver(data, post, upload):
-    """Report first so that Windows starts its cooldown, then send whatever was collected."""
+    """Report the block first, then send whatever was collected."""
     if 'outcome' in data:
         post('mac/outcome',dict(ref=data['ref'],state=data['outcome']))
         if data.get('partial'):
@@ -44,12 +44,12 @@ def collect(job, api, sleep=time.sleep):
                           daily=False,only_new=cfg['only_new']))['id']
     asked=False
     while True:
-        sleep(15)
+        stop=sleep(15)
         status=api('status')
         row=next((x for x in status['jobs'] if x['id']==ident),None)
         if not row:
             return '失败'
-        if status.get('cooldown') or any(t in str(row.get('message')) for t in ('403','429','验证码','访问受限','人机验证')):
+        if stop or status.get('cooldown') or any(t in str(row.get('message')) for t in ('403','429','验证码','访问受限','人机验证')):
             if row['state']=='采集中':
                 try:
                     api(f'jobs/{ident}/pause',{})
@@ -86,14 +86,14 @@ def main():
 
     def cycle(post):
         if not pending.exists():
-            job=post('mac/poll')
+            job=post('tasks/claim')
             if job.get('task')!='hd-list':
                 return
             try:
                 def wait(seconds):
                     time.sleep(seconds)
                     try:
-                        post('mac/beat')
+                        return post('mac/beat').get('stop',False)
                     except (OSError,RuntimeError):
                         pass
                 result=collect(job,api,wait)
@@ -110,7 +110,7 @@ def main():
             else:
                 source,content=folder/'partial-hd.json',body
                 source.write_bytes(content)
-            run(args.host,args.pin,folder,bundle=source,key=key,sha256=hashlib.sha256(content).hexdigest())
+            run(args.host,args.pin,folder,bundle=source,scheduled=body is None,key=key,sha256=hashlib.sha256(content).hexdigest())
             if body is not None:
                 source.unlink()
         deliver(data,post,upload)
