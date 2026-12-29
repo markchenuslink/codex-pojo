@@ -41,11 +41,24 @@ def audit(db, name, ip, action, status):
                (name, ip, action, status))
 
 
+CAPS = ('collect','watch','selection','listing','export')
+
+def permissions(db, name, role):
+    if role != 'operator':
+        return list(CAPS) if role == 'admin' else []
+    row = db.execute('SELECT grants FROM permissions WHERE name=?',(name,)).fetchone()
+    return row[0].split() if row else list(CAPS)
+
+def session_id(req):
+    return digest(req.app.state.cookie + ':' + req.cookies.get(req.app.state.cookie, ''))
+
 def current(request):
     with closing(connect()) as db:
-        return db.execute("""SELECT name,role FROM accounts JOIN sessions USING(name)
+        row = db.execute("""SELECT name,role FROM accounts JOIN sessions USING(name)
             WHERE token=? AND expires>? AND enabled=1""",
-            (digest(request.cookies.get(COOKIE, '')), time.time())).fetchone()
+            (session_id(request), time.time())).fetchone()
+        if row:
+            return dict(row, permissions=permissions(db,row['name'],row['role']))
 
 
 class Login(BaseModel):
@@ -57,21 +70,30 @@ class Member(Login):
     role: str
     enabled: bool
     create: bool
+    permissions: list[str] | None = None
+
+def capability(path):
+    if path == '/api/export/listings.csv': return 'export'
+    if path.startswith(('/api/listings','/api/sheets/')): return 'listing'
+    if '/watch/' in path: return 'watch'
+    if '/picks/' in path or path.startswith(('/api/agent/','/api/selection/')): return 'selection'
+    return 'collect'
 
 
-def allowed(role, method, path):
+
+def allowed(role, method, path, grants=CAPS):
     if role == 'admin':
         return True
     if method == 'GET':
-        return path != '/api/export/listings.csv' or role == 'operator'
-    if role != 'operator':
+        return path != '/api/export/listings.csv' or (role == 'operator' and 'export' in grants)
+    if role != 'operator' or capability(path) not in grants:
         return False
     if method == 'POST':
         return bool(re.fullmatch(
             r'/api/(selection/run|agent/(decide|verdict)|listings(/\d+/(generate|review))?|'
             r'competitors/(category-runs|captures(/\d+/(pause|resume))?)|'
-            r'sheets/(import|images|fields|xlsx|templates/(list|preview)|'
-            r'review/(settings|queue|progress|export|generate|identify|ocr)))|'
+            r'sheets/(import|excel|images|fields|xlsx|templates/(list|preview)|'
+            r'review/(settings|queue|progress|control|export|generate|identify|ocr)))|'
             r'(/api/hd|/lowes)(/categories)?/(jobs(/\d+/(pause|resume))?|watch/(fill|run|stop))', path))
     return method == 'PUT' and bool(re.fullmatch(
         r'/api/listings/\d+|(/api/hd|/lowes)(/categories)?/(picks|watch/member)/[^/]+', path))
@@ -90,16 +112,20 @@ def forward(method, path, query, content_type, body):
         return Response(r.content, r.status_code, headers)
 
 
-def create_app(address, dist=None):
+def create_app(address, dist=None, *, local_only=False):
     network = ipaddress.ip_interface(address).network
     hosts = {f'{ip}:8443' for ip in ('127.0.0.1', str(ipaddress.ip_interface(address).ip))}
     app = FastAPI(openapi_url=None)
+    if local_only:
+        hosts = {'127.0.0.1:5173','localhost:5173'}
+    app.state.cookie = 'giga_local_session' if local_only else COOKIE
     writes = asyncio.Lock()
     DB.parent.mkdir(exist_ok=True)
     with closing(connect()) as db:
         db.executescript("""
         CREATE TABLE IF NOT EXISTS accounts(name TEXT PRIMARY KEY, role TEXT, enabled INTEGER,
                                             salt BLOB, hash BLOB);
+        CREATE TABLE IF NOT EXISTS permissions(name TEXT PRIMARY KEY, grants TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, name TEXT, expires REAL);
         CREATE TABLE IF NOT EXISTS audit(at TEXT, name TEXT, ip TEXT, action TEXT, status INTEGER);
         CREATE INDEX IF NOT EXISTS failed ON audit(ip,action,status,at);
@@ -109,9 +135,10 @@ def create_app(address, dist=None):
     async def guard(req: Request, call_next):
         ip = ipaddress.ip_address(req.client.host)
         host = req.headers.get('host')
+        if local_only and not ip.is_loopback: return Response(status_code=403)
         if (not ip.is_loopback and ip not in network) or host not in hosts:
             return Response(status_code=403)
-        if req.method != 'GET' and req.headers.get('origin') != 'https://' + host:
+        if req.method != 'GET' and req.headers.get('origin') != ('http://' if local_only else 'https://') + host:
             return Response(status_code=403)
         result = await call_next(req)
         result.headers['Cache-Control'] = 'no-store'
@@ -148,32 +175,39 @@ def create_app(address, dist=None):
                 raise HTTPException(401, '账号或密码不正确，或账号已停用')
             token = secrets.token_urlsafe(32)
             db.execute('DELETE FROM sessions WHERE expires<=? OR token=?',
-                       (time.time(), digest(req.cookies.get(COOKIE, ''))))
-            db.execute('INSERT INTO sessions VALUES(?,?,?)', (digest(token), info.name, time.time()+28800))
+                       (time.time(), session_id(req)))
+            db.execute('INSERT INTO sessions VALUES(?,?,?)', (digest(app.state.cookie + ":" + token), info.name, time.time()+28800))
             audit(db, info.name, ip, '登录', 200)
-            response.set_cookie(COOKIE, token, secure=True, httponly=True, samesite='strict', max_age=28800)
-            return dict(name=info.name, role=row['role'])
+            response.set_cookie(app.state.cookie, token, secure=not local_only, httponly=True, samesite='strict', max_age=28800)
+            return dict(name=info.name, role=row['role'], permissions=permissions(db,info.name,row['role']))
 
     @app.post('/team/logout')
     def logout(req: Request, response: Response):
         user = current(req)
         with closing(connect()) as db, db:
-            db.execute('DELETE FROM sessions WHERE token=?', (digest(req.cookies.get(COOKIE, '')),))
+            db.execute('DELETE FROM sessions WHERE token=?', (session_id(req),))
             if user:
                 audit(db, user['name'], req.client.host, '退出', 200)
-        response.delete_cookie(COOKIE, secure=True, httponly=True)
+        response.delete_cookie(app.state.cookie, secure=not local_only, httponly=True)
 
     def admin(req):
         user = current(req)
         if not user or user['role'] != 'admin':
-            raise HTTPException(403, '仅管理员可用')
+            raise HTTPException(403 if user else 401, '仅管理员可用' if user else '请重新登录')
         return user['name']
+
+    from backend import nodes, instructions, mac_plan
+    from backend import product_catalog
+    product_catalog.install(app, DB.parent.parent, current)
+    mac_plan.install_admin(app, DB.parent, admin)
+    instructions.install(app, connect, current, admin, audit)
+    nodes.install(app, DB.parent/'nodes.json', connect, admin, audit)
 
     @app.get('/team/manage')
     def manage(req: Request):
         admin(req)
         with closing(connect()) as db:
-            return dict(members=db.execute('SELECT name,role,enabled FROM accounts').fetchall(),
+            return dict(members=[dict(r,permissions=permissions(db,r['name'],r['role'])) for r in db.execute('SELECT name,role,enabled FROM accounts ORDER BY name')],
                         logs=db.execute('SELECT * FROM audit ORDER BY rowid DESC LIMIT 200').fetchall())
 
     @app.post('/team/member')
@@ -188,6 +222,12 @@ def create_app(address, dist=None):
                 raise HTTPException(409, '账号已存在或列表已变动，请刷新')
             if (info.create or info.password) and len(info.password) < 12:
                 raise HTTPException(400, '密码至少 12 位')
+            if info.permissions is not None and not set(info.permissions).issubset(CAPS):
+                raise HTTPException(400,'未知操作权限')
+            if info.role != 'operator':
+                db.execute('DELETE FROM permissions WHERE name=?',(info.name,))
+            elif info.permissions is not None:
+                db.execute('INSERT OR REPLACE INTO permissions VALUES(?,?)',(info.name,' '.join(sorted(set(info.permissions)))))
             if info.create:
                 db.execute('INSERT INTO accounts(name) VALUES(?)', (info.name,))
             db.execute('UPDATE accounts SET role=?,enabled=? WHERE name=?', (info.role, info.enabled, info.name))
@@ -196,7 +236,7 @@ def create_app(address, dist=None):
                 db.execute('UPDATE accounts SET salt=?,hash=? WHERE name=?',
                            (salt, password_hash(info.password, salt), info.name))
             db.execute('DELETE FROM sessions WHERE name=?', (info.name,))
-            audit(db, actor, req.client.host, f'账号 {info.name} {info.role} enabled={info.enabled}', 200)
+            audit(db, actor, req.client.host, f'账号 {info.name} {info.role} enabled={info.enabled} grants={",".join(permissions(db,info.name,info.role))}', 200)
 
     if dist:
         app.mount('/assets', StaticFiles(directory=dist/'assets'))
@@ -224,7 +264,7 @@ def create_app(address, dist=None):
                 raise HTTPException(401, '请重新登录')
             status = 403
             try:
-                if not allowed(user['role'], req.method, path):
+                if not allowed(user['role'], req.method, path, user['permissions']):
                     raise HTTPException(403, '当前账号没有此操作权限')
                 status = 502
                 result = await run_in_threadpool(forward, req.method, path, req.url.query,

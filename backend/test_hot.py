@@ -46,14 +46,14 @@ class CooldownTest(unittest.TestCase):
         self.enterContext(patch.object(agent_store,'DB',Path(root)/'agent.db'))
         self.enterContext(patch.dict(reader._last,clear=True))
 
-    def test_denial_blocks_only_that_site_without_opening_pages(self):
-        hd,low='https://www.homedepot.com/b/x','https://www.lowes.com/pl/x'
-        with patch.object(reader,'exchange',side_effect=reader.AccessBlocked('HTTP 403')) as call:
-            with self.assertRaises(reader.AccessBlocked): reader.request('hd',hd)
-            with self.assertRaisesRegex(reader.AccessBlocked,'冷却中'): reader.request('hd_detail','https://www.homedepot.com/p/x/1')
-            self.assertEqual(call.call_count,1)
-        with patch.object(reader,'exchange',return_value={'ok':1}): self.assertEqual(reader.request('lowes',low),{'ok':1})
-        with patch.object(reader.time,'time',return_value=time.time()+reader.COOLDOWN+1): self.assertEqual(reader.cooling('hd'),0)
+    def test_hd_stops_job_only_lowes_keeps_site_hold(self):
+        with patch.object(reader,'exchange',side_effect=reader.AccessBlocked('verification')):
+            with self.assertRaises(reader.AccessBlocked):
+                reader.request('hd','https://www.homedepot.com/b/x')
+            self.assertEqual(reader.cooling('hd'),0)
+            with self.assertRaises(reader.AccessBlocked):
+                reader.request('lowes','https://www.lowes.com/pl/x')
+            self.assertGreater(reader.cooling('lowes'),0)
 
     def test_pages_are_spaced_even_after_errors(self):
         with patch.object(reader,'exchange',side_effect=ValueError('x')),patch.object(reader.time,'sleep') as sleep:

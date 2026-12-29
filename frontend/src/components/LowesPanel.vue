@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import MacPlan from './MacPlan.vue'
+import TrialInbox from './TrialInbox.vue'
+import CollectionInstructions from './CollectionInstructions.vue'
+import WatchTrend from './WatchTrend.vue'
 import WatchSchedule from './WatchSchedule.vue'
 import WatchRecords from './WatchRecords.vue'
 import MarketControls from './MarketControls.vue'
@@ -15,10 +19,10 @@ const props = defineProps<{view:string,hd?:boolean,category:string,categories:{n
 const platform=props.hd?'Home Depot':'Lowe’s'
 const emit=defineEmits<{category:[value:string]}>()
 const custom=props.category!=='Bathroom Vanities'
-import { protect,user } from '../team'
+import { protect,user,can } from '../team'
 const isAdmin=computed(()=>!user.value || user.value.role==='admin')
-const viewer=computed(()=>user.value?.role==='viewer')
-const base=import.meta.env.PROD?(props.hd?'/api/hd':'/lowes'):props.hd?'http://127.0.0.1:8000/api/hd':'http://127.0.0.1:8002'
+const viewer=computed(()=>!can('collect'))
+const base=props.hd?'/api/hd':'/lowes'
 const api=axios.create({baseURL:base+(custom?'/categories':''),params:custom?{category:props.category}:{},timeout:15000})
 protect(api)
 const editEntry=ref(false),entry=ref(''),splits=ref('')
@@ -157,14 +161,7 @@ let timer:number, version=0, signature=''
 // An in-place upgrade can serve the daily scheduler on the upgrade port
 // while the original API finishes its other jobs against the same database.
 async function readStatus(){
-  const current=await api.get('/status')
-  const daily=current.data.daily_new
-  if(import.meta.env.PROD || !props.hd || custom || !collecting.value || !daily?.hold || daily.recovery_version) return current
-  try {
-    const updated=await axios.get('http://127.0.0.1:8001/api/hd/status',{timeout:3500})
-    if(updated.data.daily_new?.recovery_version>=2) return updated
-  } catch { /* Only the standard API is running. */ }
-  return current
+  return api.get('/status')
 }
 async function refresh(force=false){
   const current=++version
@@ -269,9 +266,14 @@ onUnmounted(()=>window.clearInterval(timer))
         <div>最近采集<strong>{{quota?.state || status.jobs[0]?.state || '暂无记录'}}</strong></div>
       </template>
     </div>
-    <section v-if="view==='采集任务'" class="box">
+    <el-alert v-if="status.cooldown && (collecting || view==='重点监测')" type="warning" :closable="false" show-icon
+      style="margin-bottom:14px" :title="platform+' 访问受限，不建议执行采集'"
+      description="系统已暂停访问该站点。已采集的数据仍可查看，限制解除后可继续采集。"/>
+    <section v-if="view==='采集任务'" class="schedule">
+      <div class="devices">
+      <div class="device">
       <div class="plan-title">
-        <h2>每日采集计划</h2>
+        <h2>{{hd&&!custom?"Windows · ":""}}每日采集计划</h2>
         <el-tag :type="status.plan.at?'success':'info'">{{status.plan.at?'已启用 · '+status.plan.at+' · '+status.plan.quantity+' 件':'未启用'}}</el-tag>
         <small v-if="status.plan.at && status.plan.max_runs">今日已启动 {{quota?.starts_today ?? status.jobs.find((j:any)=>j.plan_day===new Date().toLocaleDateString('sv-SE'))?.runs ?? 0}} / {{status.plan.max_runs}} 次</small>
         <el-button v-if="isAdmin && custom && status.entry" link type="primary" :disabled="!!running" @click="openEntry">设置采集入口</el-button>
@@ -287,28 +289,20 @@ onUnmounted(()=>window.clearInterval(timer))
         <template #footer><el-button @click="editEntry=false">取消</el-button><el-button type="primary" :loading="busy" @click="act('/entry',{url:entry,splits:splitList},'put')">保存入口</el-button></template>
       </el-dialog>
       <el-alert v-if="online && !status.collection_limits" type="warning" :closable="false" title="当前采集服务版本较旧，请重启后台以启用时长、次数和评价筛选。"/>
-      <div class="tools"><el-tag>普通 Chrome</el-tag>列表采集只读取商品卡片。重点监测只打开名单内当日缺测的商品详情。
-        <small>请在后端电脑保持 Chrome 和前台分层采集扩展运行。遇到访问限制会停止。</small>
-      </div>
-      <div class="tools plan">
-        <label>每日采集数量</label>
-        <el-input-number aria-label="每日采集数量" v-model="quantity" :min="1" :max="100000" :precision="0" style="width:150px"/> 件
-        <label for="plan-time">执行时间</label><input id="plan-time" v-model="at" type="time"/>
-      </div>
-      <div class="tools plan limits">
-        <label>每次最长</label>
-        <el-input-number aria-label="每次最长分钟" v-model="maxMinutes" :min="0" :max="1440" :precision="0" controls-position="right"/> 分钟
-        <label>每天最多</label>
-        <el-input-number aria-label="每天最多启动次数" v-model="maxRuns" :min="0" :max="1440" :precision="0" controls-position="right"/> 次
-        <label>结束后间隔</label>
-        <el-input-number aria-label="两次间隔分钟" v-model="intervalMinutes" :min="1" :max="1440" :precision="0" controls-position="right"/> 分钟
+      <p class="hint">请保持 Chrome 和采集扩展运行。列表只读商品卡片，重点监测只打开当日缺测的详情页。遇到访问限制会停止。</p>
+      <div class="fields">
+        <label>每日目标（件）<el-input-number aria-label="每日采集数量" v-model="quantity" :min="1" :max="100000" :precision="0" controls-position="right"/></label>
+        <label>执行时间<input id="plan-time" v-model="at" type="time"/></label>
+        <label>每次最长（分钟）<el-input-number aria-label="每次最长分钟" v-model="maxMinutes" :min="0" :max="1440" :precision="0" controls-position="right"/></label>
+        <label>每天最多（次）<el-input-number aria-label="每天最多启动次数" v-model="maxRuns" :min="0" :max="1440" :precision="0" controls-position="right"/></label>
+        <label>结束后间隔（分钟）<el-input-number aria-label="两次间隔分钟" v-model="intervalMinutes" :min="1" :max="1440" :precision="0" controls-position="right"/></label>
       </div>
       <small class="limits">时长和次数填 0 表示不限。自动重试计入次数，手动采集单独计算。仅采集有评分且至少有 1 条评论的商品。</small>
-      <div class="tools plan">
+      <div class="actions">
         <el-button type="primary" v-if="isAdmin" :disabled="!online || busy || !at || !quantity || !limitsValid || !status.collection_limits"
           @click="act('/plan',{provider:'chrome',at,quantity,daily:false,only_new:true,max_minutes:maxMinutes,max_runs:maxRuns,interval_minutes:intervalMinutes},'put')">{{status.plan.at?'更新计划':'启用计划'}}</el-button>
         <el-button v-if="isAdmin && status.plan.at" :disabled="busy || !online" @click="act('/plan',{...status.plan,at:'',quantity:status.plan.quantity,daily:!!status.plan.daily,only_new:!!status.plan.only_new},'put')">停用计划</el-button>
-        <el-button type="primary" plain :disabled="busy || !online || !status.collection_limits || !!running || status.watch?.running || quota?.state==='冷却中'" v-if="!viewer" @click="openManual">手动采集</el-button>
+        <el-button class="manual" :disabled="busy || !online || !status.collection_limits || !!running || status.watch?.running || quota?.state==='冷却中'" v-if="!viewer" @click="openManual">手动采集</el-button>
       </div>
       <el-dialog v-model="manualOpen" title="手动采集" width="min(420px,94vw)" :close-on-click-modal="false">
         <el-checkbox v-if="hd" v-model="hdOnlyNew">仅入库历史未见商品</el-checkbox>
@@ -322,9 +316,15 @@ onUnmounted(()=>window.clearInterval(timer))
             @click="act('/jobs',{provider:'chrome',quantity:manualQuantity,max_minutes:manualMinutes,daily:false,only_new:hd?hdOnlyNew:true})">{{quota?.state==='访问受限'?'已确认恢复，开始采集':'开始采集'}}</el-button>
         </template>
       </el-dialog>
+      </div>
+      <MacPlan v-if="hd && !custom && isAdmin"/>
+      </div>
+      <CollectionInstructions v-if="can('collect')" :market="hd?'hd':'lowes'" :category="category" :plan="status.plan"/>
     </section>
-    <section v-if="collecting" class="box">
-      <div class="plan-title"><h2>采集记录</h2><small>最近 5 条</small></div>
+    <section v-if="collecting" class="box records">
+      <div class="plan-title"><h2>采集记录</h2></div>
+      <TrialInbox v-if="hd && !custom && isAdmin"/>
+      <div class="plan-title"><b>{{hd&&!custom?'Windows · ':''}}本机记录</b><small>最近 5 条</small></div>
       <el-table :data="recentJobs" row-key="id" empty-text="暂无采集记录">
         <el-table-column label="开始时间" min-width="176"><template #default="{row}">{{row.started.replace('T',' ')}}</template></el-table-column>
         <el-table-column label="状态" min-width="180"><template #default="{row}">
@@ -339,14 +339,13 @@ onUnmounted(()=>window.clearInterval(timer))
       </el-table>
     </section>
     <section v-if="view==='重点监测'" class="box">
-      <el-alert v-if="status.cooldown" type="warning" :closable="false" show-icon style="margin-bottom:14px" :title="platform+' 访问受限，约 '+Math.ceil(status.cooldown/60)+' 分钟内不会打开该网站页面，已采数据不受影响。'"/>
       <template v-if="rules">
         <WatchSchedule v-model="rules" :hd="hd" :hot="!custom" :busy="busy || !isAdmin" @save="act('/watch/rules',rules,'put')"/>
         <div class="tools">
           <b>监测列表 {{focus.items.length}} 件</b>
           <el-input-number v-model="batchSize" :min="1" :max="500" :precision="0"/>
-          <el-button title="优先加入评分和评论达标的商品，数量不足时优先补入评论达标的商品，再按评分、评论数补足。自动入库条件保持不变。" :disabled="busy||!batchSize" @click="act('/watch/fill?limit='+batchSize)">批量加入</el-button>
-          <el-button type="primary" :disabled="busy||!!focus.running||!!focus.queued||(custom&&!focus.items.length)" @click="act('/watch/run')">{{custom?'立即补测':'找热款并更新'}}</el-button>
+          <el-button title="优先加入评分和评论达标的商品，数量不足时优先补入评论达标的商品，再按评分、评论数补足。自动入库条件保持不变。" :disabled="!can('watch') || busy||!batchSize" @click="act('/watch/fill?limit='+batchSize)">批量加入</el-button>
+          <el-button type="primary" :disabled="!can('watch') || busy||!!focus.running||!!focus.queued||(custom&&!focus.items.length)" @click="act('/watch/run')">{{custom?'立即补测':'找热款并更新'}}</el-button>
           <el-button v-if="focus.running||focus.queued" @click="act('/watch/stop')">停止本次</el-button>
           <WatchRecords :focus="focus" :hd="hd" :category="category"/>
         </div>
@@ -363,8 +362,7 @@ onUnmounted(()=>window.clearInterval(timer))
             <template #default="{row}"><el-checkbox :model-value="chosen.includes(row.id)" @change="chosen=$event?[...chosen,row.id]:chosen.filter(id=>id!==row.id)" :disabled="busy||!!row.admitted" :aria-label="'选择 '+row.id" /></template>
           </el-table-column>
           <el-table-column type="expand"><template #default="{row}">
-            <p v-for="s in row.samples" :key="s.day">{{s.day}}　价格 $ {{s.price}}　评分 {{s.rating}}　评论 {{s.reviews}}</p>
-            <p v-if="!row.samples.length">暂无有效记录</p>
+            <WatchTrend :samples="row.samples"/>
           </template></el-table-column>
           <el-table-column label="商品" prop="title" sortable="custom" min-width="245"><template #default="{row}"><div class="product"><ProductThumbnail :src="row.image" :alt="row.title"/><div><a :href="row.url" target="_blank" rel="noopener">{{row.title}}</a><small>{{row.id}}</small></div></div></template></el-table-column>
           <el-table-column label="价格 ($)" prop="price" sortable="custom" width="108"><template #default="{row}">{{row.price??'—'}}</template></el-table-column>
@@ -375,9 +373,12 @@ onUnmounted(()=>window.clearInterval(timer))
           <el-table-column label="7 天新增" prop="metrics.recent_delta" sortable="custom" width="108"><template #default="{row}">{{row.metrics.recent_delta??'—'}}</template></el-table-column>
           <el-table-column label="日均新增" prop="metrics.daily" sortable="custom" width="118"><template #default="{row}">{{row.metrics.daily??'—'}} {{row.metrics.trend&&row.metrics.trend!=='平稳'?row.metrics.trend:''}}</template></el-table-column>
           <el-table-column label="价格波动" prop="metrics.swing" sortable="custom" width="110"><template #default="{row}">{{row.metrics.swing==null?'—':row.metrics.swing+'%'}}</template></el-table-column>
+          <el-table-column v-if="hd && !custom" label="今日监测" min-width="165"><template #default="{row}">
+            <span :style="{color:row.update_note==='今日已更新'?'#087758':'#885414'}">{{row.update_note||'—'}}</span>
+          </template></el-table-column>
           <el-table-column label="采集时间" prop="started" sortable="custom" width="114"><template #default="{row}">{{row.started?.replace('T',' ').slice(0,16)??'—'}}</template></el-table-column>
           <el-table-column label="动销判断" min-width="160"><template #default="{row}">{{row.admitted?'已于 '+row.admitted+' 入库':row.metrics.stage+(row.metrics.approved?'，详见云仓匹配':'：'+row.metrics.reason)}}</template></el-table-column>
-          <el-table-column width="100"><template #default="{row}"><el-button link v-if="!row.admitted" :disabled="busy" @click="act('/watch/member/'+row.id+'?selected=false',{},'put')">移出监测</el-button></template></el-table-column>
+          <el-table-column width="100"><template #default="{row}"><el-button link v-if="!row.admitted" :disabled="!can('watch') || busy" @click="act('/watch/member/'+row.id+'?selected=false',{},'put')">移出监测</el-button></template></el-table-column>
         </el-table>
         <el-pagination v-if="watchRows.length>20" v-model:current-page="watchPage" :page-size="20" :total="watchRows.length" layout="total,prev,pager,next"/>
       </template>
@@ -413,10 +414,10 @@ onUnmounted(()=>window.clearInterval(timer))
         <el-table-column label="评论" width="85"><template #default="{row}">{{row.reviews??'—'}}</template></el-table-column>
         <el-table-column label="评论变化" width="90"><template #default="{row}">{{row.delta.reviews??'—'}}</template></el-table-column>
         <el-table-column label="重点监测" width="95" fixed="right"><template #default="{row}">
-          <el-button link type="primary" :disabled="busy||!online||status.watching?.includes(row.id)" @click="act('/watch/member/'+row.id+'?selected=true',{},'put')">{{status.watching?.includes(row.id)?'已加入':'加入监测'}}</el-button>
+          <el-button link type="primary" :disabled="!can('watch') || busy||!online||status.watching?.includes(row.id)" @click="act('/watch/member/'+row.id+'?selected=true',{},'put')">{{status.watching?.includes(row.id)?'已加入':'加入监测'}}</el-button>
         </template></el-table-column>
         <el-table-column label="竞品收藏" width="90" fixed="right"><template #default="{row}">
-          <el-button :disabled="busy || !online" link :type="row.picked?'info':'primary'" @click="act('/picks/'+row.id+'?selected='+!row.picked,{},'put')">{{row.picked?'移出':'加入'}}</el-button>
+          <el-button :disabled="!can('selection') || busy || !online" link :type="row.picked?'info':'primary'" @click="act('/picks/'+row.id+'?selected='+!row.picked,{},'put')">{{row.picked?'移出':'加入'}}</el-button>
         </template></el-table-column>
       </el-table>
       <el-pagination v-if="visible.length>20" v-model:current-page="page" :page-size="20" :total="visible.length" layout="prev,pager,next"/>
@@ -450,4 +451,23 @@ small{display:block}
 .ideas{display:flex;flex-wrap:wrap;gap:8px;max-height:150px;overflow:auto}.ideas .el-button{margin:0}
 .el-pagination{margin-top:16px}
 @media(max-width:1050px){.summary{grid-template-columns:repeat(2,1fr)}}
+.schedule{container-type:inline-size;margin-bottom:16px}
+.devices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,510px),1fr));gap:16px;margin-bottom:16px}
+.records>.plan-title:first-child{border-bottom:1px solid #e6ecf4;padding-bottom:14px}
+.records>.plan-title:first-child h2{font-size:18px}
+</style>
+<style>
+.lowes .schedule .device{display:flex;flex-direction:column;min-width:0;background:white;border:1px solid #dae3ef;border-radius:12px;padding:20px;box-shadow:0 2px 5px #19396306}
+.lowes .schedule .device .plan-title{display:flex;align-items:center;flex-wrap:wrap;margin:0;gap:10px;min-height:28px}
+.lowes .schedule .device .hint,.lowes .schedule .device small.limits{font-size:13px;color:#53677f;line-height:1.65;margin:12px 0 16px}
+.lowes .schedule .fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(136px,1fr));gap:14px}
+.lowes .schedule .fields > label:not(.el-checkbox){display:grid;gap:7px;color:#354961;font-size:14px;align-content:start}
+.lowes .schedule .fields .el-input-number,.lowes .schedule .fields .el-date-editor,.lowes .schedule .fields #plan-time{width:100%;min-width:0;height:34px}
+.lowes .schedule .fields #plan-time{border:1px solid #dcdfe6;border-radius:4px;padding:0 10px;background:white;text-align:center;color:#455469}
+.lowes .schedule .device .actions{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:auto;border-top:1px solid #e6ecf4;padding-top:16px}
+.lowes .schedule .actions .el-button{margin:0}
+.lowes .schedule .actions .manual{margin-left:auto;color:#315bce}
+.lowes .schedule .actions .manual.is-disabled{color:#94a3b8}
+.lowes .schedule .device .plan-title h2{font-size:16px;color:#163865;margin:0}
+@container (min-width:1036px){.lowes .schedule .devices:has(.mac-plan) .fields{grid-template-columns:repeat(3,1fr)}}
 </style>

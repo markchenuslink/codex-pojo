@@ -10,7 +10,7 @@ from pathlib import Path
 import ssl
 
 
-def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None, collect_cache=False, worker=None):
+def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None, collect_cache=False, worker=None, scheduled=False):
     ipaddress.IPv4Address(host)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     # Private self-signed server. Pin the whole DER certificate before sending HTTP.
@@ -68,7 +68,7 @@ def run(host, pin, folder, port=8743, *, bundle=None, key=None, sha256=None, col
         count = len(json.loads(raw.decode('utf-8-sig'))['records'])
         if collect_cache and (len(raw),count) != (job['size'],job['total']):
             raise RuntimeError('Unexpected file size or record count')
-        receipt = post('hd-trials',raw)
+        receipt = post('tasks/result' if scheduled else 'hd-trials',raw)
         if (receipt['sha256'],receipt['bytes'],receipt['record_count'],receipt['idempotency_key'],
             receipt['status']) != (sha256,len(raw),count,key,'pending_review'):
             raise RuntimeError('Unexpected receipt. Keep queued file.')

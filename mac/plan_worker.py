@@ -21,12 +21,12 @@ def collect(job, api, sleep=time.sleep):
     ident=api('jobs',dict(provider='chrome',quantity=cfg['quantity'],max_minutes=cfg['minutes'],
                           daily=False,only_new=cfg['only_new']))['id']
     while True:
-        sleep(15)
+        stop=sleep(15)
         status=api('status')
         row=next((x for x in status['jobs'] if x['id']==ident),None)
         if not row:
             return '失败'
-        if status.get('cooldown') or any(t in str(row.get('message')) for t in ('403','429','验证码','访问受限','人机验证')):
+        if stop or status.get('cooldown') or any(t in str(row.get('message')) for t in ('403','429','验证码','访问受限','人机验证')):
             if row['state']=='采集中':
                 try:
                     api(f'jobs/{ident}/pause',{})
@@ -61,14 +61,14 @@ def main():
 
     def cycle(post):
         if not pending.exists():
-            job=post('mac/poll')
+            job=post('tasks/claim')
             if job.get('task')!='hd-list':
                 return
             try:
                 def wait(seconds):
                     time.sleep(seconds)
                     try:
-                        post('mac/beat')
+                        return post('mac/beat').get('stop',False)
                     except (OSError,RuntimeError):
                         pass
                 result=collect(job,api,wait)
@@ -79,10 +79,12 @@ def main():
             tmp.replace(pending)
         raw=pending.read_bytes()
         data=json.loads(raw)
-        if 'outcome' in data:
+        if data.get('outcome')=='受限停止':
+            post('blocks',dict(ref=data['ref'],platform='hd',reason='restricted'))
+        elif 'outcome' in data:
             post('mac/outcome',dict(ref=data['ref'],state=data['outcome']))
         else:
-            run(args.host,args.pin,folder,bundle=pending,key=data['ref'],sha256=hashlib.sha256(raw).hexdigest())
+            run(args.host,args.pin,folder,bundle=pending,scheduled=True,key=data['ref'],sha256=hashlib.sha256(raw).hexdigest())
         pending.unlink()
 
     while True:

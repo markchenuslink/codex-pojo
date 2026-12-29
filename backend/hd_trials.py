@@ -9,6 +9,7 @@ from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
 PATH = '/v1/hd-trials'
+RESULT = '/v1/tasks/result'
 LIMIT = 2 * 1024 * 1024
 VERSION = 'pojo-hd-trial-v1'
 
@@ -65,7 +66,7 @@ def install(app, connect, state):
             db.execute('UPDATE pull_jobs SET claimed=? WHERE ref=?',(time.time(),job[0]))
             return dict(task='cached-hd',key=job[0],sha256=job[1],size=job[2],total=job[3])
 
-    def receive(raw, key, claimed, schema):
+    def receive(raw, key, claimed, schema, formal):
         if not re.fullmatch('[a-zA-Z0-9_-]{16,128}', key):
             raise HTTPException(400, 'Invalid Idempotency-Key')
         sha = hashlib.sha256(raw).hexdigest()
@@ -84,6 +85,13 @@ def install(app, connect, state):
             raise HTTPException(422, 'Expected pojo-hd-trial-v1')
         if 'schema' in obj and obj['schema'] != VERSION:
             raise HTTPException(422, 'Conflicting schema')
+        if formal:
+            if not re.fullmatch(r'mac-hd-[0-9]{8}(?:-manual-[a-f0-9]{12})?-list',key):
+                raise HTTPException(409,'Expected claimed task ref')
+            required = dict(ref=key, node_id='mac-mini', platform='hd', category='bathroom-vanities',
+                            mode='scheduled', schema=VERSION)
+            if any(obj.get(k)!=v for k,v in required.items()):
+                raise HTTPException(422,'Task metadata mismatch')
         manifest = state/'expected-trials.json'
         expected = json.loads(manifest.read_text(encoding='utf-8-sig')) if manifest.exists() else {}
         if key in expected and expected[key] != [sha,len(raw),len(rows)]:
@@ -97,7 +105,7 @@ def install(app, connect, state):
             received = old[2] if old else time.time()
             if not old:
                 if key.startswith('mac-hd-'):
-                    if not db.execute("UPDATE mac_runs SET state='已回传' WHERE ref=? AND state='已领取'",(key,)).rowcount:
+                    if not db.execute("UPDATE mac_runs SET state='已回传' WHERE ref=? AND state='已领取' AND target>=?",(key,len(rows))).rowcount:
                         raise HTTPException(409,'No active plan job')
                 index_records(db,key,rows)
                 db.execute('INSERT INTO hd_trials VALUES(?,?,?,?,?)',
@@ -105,10 +113,11 @@ def install(app, connect, state):
         return dict(status='pending_review',idempotency_key=key,sha256=sha,
                     bytes=len(raw),record_count=len(rows),duplicate=bool(old),received=received)
 
+    @app.post(RESULT)
     @app.post(PATH)
     async def upload(req: Request):
         h = req.headers
         if h.get('content-type','').split(';')[0].strip().lower() != 'application/json':
             raise HTTPException(415, 'Expected application/json')
         return await run_in_threadpool(receive, await req.body(), h.get('idempotency-key',''),
-                                       h.get('x-content-sha256',''),h.get('x-pojo-schema',''))
+                                       h.get('x-content-sha256',''),h.get('x-pojo-schema',''),req.url.path==RESULT)

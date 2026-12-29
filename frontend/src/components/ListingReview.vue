@@ -9,8 +9,9 @@ const active=computed(()=>rows.value[index.value])
 const approved=computed(()=>rows.value.filter(x=>x.checked).length)
 const saving=ref(false)
 const value=(r:any,f:any)=>String(r.changes[f.i]??f.value??'')
-const missing=(r:any,f:any)=>!value(r,f).trim()&&f.source!=='导出时嵌入首图'
+const missing=(r:any,f:any)=>!f.skipped&&!value(r,f).trim()&&f.source!=='导出时嵌入首图'
 function problem(r:any,f:any){
+ if(f.skipped&&!(f.i in r.changes))return ''
  const s=value(r,f)
  if(s.length>f.limit)return '超出字符上限'
  if(f.role==='title'&&!s.trim())return '标题必填'
@@ -87,7 +88,7 @@ function apply(r:any,m:any){
  update(r,f,m.value);mode.value='全部';search.value=m.label
 }
 function adopt(r:any,values:Record<string,string>){
- for(const f of r.fields)if(f.role&&values[f.role])update(r,f,values[f.role])
+ for(const f of r.fields)if(!f.skipped&&f.role&&values[f.role])update(r,f,values[f.role])
  mode.value='文案';search.value=''
 }
 function approve(){
@@ -129,6 +130,18 @@ async function save(){
     <template v-if="active.loaded">
      <aside>
       <b>云仓原标题</b><p>{{active.item.original}}</p>
+      <el-alert v-if="active.originalBook" type="info" :closable="false" title="按原表导出，包含所有原始行与工作表。只回填本次审核的商品，新增字段见附表。"/>
+      <div v-if="active.assets" class="asset-check">
+        <strong>云仓素材核验</strong>
+        <div v-for="entry in active.assets" :key="entry.label">
+          <el-tag :type="entry.status==='有'?'success':'warning'" size="small">{{entry.label}} · {{entry.status}}</el-tag>
+          <small>{{entry.origin}} {{entry.time}} {{entry.note}}</small>
+          <details v-if="entry.links.length"><summary>{{entry.links.length}} 个链接</summary>
+            <a v-for="([title,url],i) in entry.links" :key="i" :href="url" target="_blank" rel="noopener noreferrer">{{Number(i)+1}}. {{title}}</a>
+          </details>
+        </div>
+        <small>仅核对资料记录。历史链接可能过期，证书适用范围需另行核实。</small>
+      </div>
       <el-alert v-for="w in active.warnings" :key="w" type="warning" :title="w" :closable="false"/>
       <p>商品图与详情图 · 点击放大核对</p>
       <div class="gallery"><div v-for="(url,i) in active.images" :key="url"><el-image :src="url" fit="contain" :preview-src-list="active.images" :initial-index="Number(i)" preview-teleported/><small>{{Number(i)+1}}</small></div></div>
@@ -142,7 +155,11 @@ async function save(){
        <el-button v-if="!m.value.startsWith('请核对')" link type="primary" @click="apply(active,m)">采用</el-button>
       </div>
       <details><summary>OCR 原文 ({{active.lines.length}})</summary><p v-for="l in active.lines" :key="l.image">图 {{l.image+1}} · {{l.text}}</p></details>
-      <details open><summary>云仓卖点与详情</summary><p>{{active.chars}}</p><p>{{active.desc}}</p></details>
+      <details v-if="active.copyEvidence" open><summary>文案依据 · {{active.copyEvidence.origin}}</summary>
+       <small>{{active.item.sku}} · {{active.copyEvidence.time}}</small>
+       <p>{{active.copyEvidence.title}}</p><p>{{active.copyEvidence.features}}</p><p>{{active.copyEvidence.details}}</p>
+      </details>
+      <details><summary>原表与云仓资料</summary><p>{{active.chars}}</p><p>{{active.desc}}</p></details>
      </aside>
      <section>
       <ListingCopy :row="active" :post="post" @adopt="adopt"/>
@@ -152,7 +169,11 @@ async function save(){
        <span>{{fields.length}} 列</span>
       </div>
       <div v-for="f in fields" :key="f.i" class="field" :class="{bad:problem(active,f)}">
-       <div><b>{{column(f.i)}} · {{f.label}}</b><small>{{f.source}}</small></div>
+       <div><b>{{column(f.i)}} · {{f.label}}</b><small>{{f.source}}</small>
+        <details v-if="f.original!=null&&String(f.original)!==value(active,f)">
+         <summary>对照原表</summary><small>{{f.original}}</small>
+         <el-button link type="primary" @click="update(active,f,String(f.original))">用原表值</el-button>
+        </details></div>
        <div>
         <el-input type="textarea" :autosize="{minRows:1,maxRows:8}" :model-value="value(active,f)" @input="(v:string)=>update(active,f,v)" :placeholder="missing(active,f)?'待核对，可留空':f.source"/>
         <small v-if="f.limit<32767">{{value(active,f).length}} / {{f.limit}}</small>
@@ -176,6 +197,10 @@ async function save(){
  </el-dialog>
 </template>
 <style scoped>
+.asset-check{background:#f1f7fa;border:1px solid #d8e5ef;border-radius:8px;padding:12px;color:#204b63;line-height:1.7;margin-bottom:10px}
+.asset-check>div{margin:6px 0}.asset-check small{margin-left:6px;color:#52687e}
+.asset-check summary{cursor:pointer;font-size:13px}.asset-check a{display:block;overflow-wrap:anywhere;color:#285bb1}
+
 .actions{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
 .actions .el-button{margin:0}
 .work{display:grid;grid-template-columns:34% 1fr;height:62vh;gap:20px;margin-top:15px}

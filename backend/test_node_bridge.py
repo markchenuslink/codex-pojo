@@ -21,6 +21,8 @@ class BridgeTest(unittest.TestCase):
     def test_protocol(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ',{'POJO_NODE_TOKEN':''}):
             state = Path(folder)
+            self.enterContext(patch('backend.agent_store.DB',state/'agent.db'))
+            self.enterContext(patch('backend.chrome_reader.COOLDOWN_FILE',state/'cooldown.json'))
             with patch.object(team_start,'STATE',state):
                 cert,key=team_start.certificate('127.0.0.1')
             db=sqlite3.connect(state/'accounts.db')
@@ -76,31 +78,83 @@ class BridgeTest(unittest.TestCase):
                 self.assertEqual(status('hd-trials'),401)
                 from mac.plan_worker import collect
                 def poll(post):
-                    return post('mac/poll')
+                    return post('tasks/claim')
                 def claim():
                     return run('127.0.0.1',pin,state,port,worker=poll)
                 self.assertIsNone(claim()['task'])
                 with sqlite3.connect(state/'bridge.db') as cfg:
-                    cfg.execute('INSERT INTO mac_plan VALUES(1,?,?,?)',(json.dumps(dict(enabled=True,at='00:00')),'tester',time.time()))
+                    cfg.execute('INSERT INTO mac_plan VALUES(1,?,?,?)',(json.dumps(dict(enabled=True,at='00:00',quantity=1000)),'tester',time.time()))
                 cfg.close()
-                with patch('backend.mac_plan.central_gate',return_value='cooldown'):
-                    self.assertIsNone(claim()['task'])
-                with patch('backend.mac_plan.central_gate',return_value=''):
-                    plan=claim()
+                with patch('backend.chrome_reader.cooling',return_value=60), patch('requests.Session.get',side_effect=AssertionError('Windows collector dependency')), patch('backend.pacing.status',side_effect=sqlite3.OperationalError('offline')):
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(4) as pool:
+                        replies=list(pool.map(lambda _:claim(),range(4)))
+                    self.assertEqual(sum(bool(r['task']) for r in replies),1)
+                    plan=next(r for r in replies if r['task'])
+                    self.assertEqual(plan['list_allowance'],1000)
                     self.assertEqual(plan['task'],'hd-list')
                     self.assertIsNone(claim()['task'])
                 self.assertEqual(collect(plan,lambda path:dict(cooldown=15)),'受限停止')
                 def fake(path,data=None):
                     if path=='status':
                         return dict(plan={},watch=dict(running=False),jobs=[dict(id=7,state='完成')])
-                    if path=='jobs': return dict(id=7)
+                    if path=='jobs':
+                        self.assertEqual(data['quantity'],1000)
+                        return dict(id=7)
                     self.assertEqual(path,'items?job=7')
-                    return [dict(id=45,title='test')]
+                    return [dict(id=i+1,title='test'*300) for i in range(1000)]
                 record=collect(plan,fake,lambda n:None)
+                record['ref']=plan['ref']
                 bundle.write_text(json.dumps(record))
                 digest=hashlib.sha256(bundle.read_bytes()).hexdigest()
-                ack=run('127.0.0.1',pin,state,port,bundle=bundle,key=plan['ref'],sha256=digest)
-                self.assertEqual(ack['record_count'],1)
+                ack=run('127.0.0.1',pin,state,port,bundle=bundle,key=plan['ref'],sha256=digest,scheduled=True)
+                self.assertEqual(ack['record_count'],1000)
+                self.assertTrue(run('127.0.0.1',pin,state,port,bundle=bundle,key=plan['ref'],
+                                    sha256=digest,scheduled=True)['duplicate'])
+                from backend import mac_plan
+                from fastapi import FastAPI, HTTPException
+                app=FastAPI()
+                mac_plan.install_admin(app,state,lambda req:'admin')
+                start=next(r.endpoint for r in app.routes if r.path=='/team/mac-plan/start')
+                with sqlite3.connect(state/'bridge.db') as cfg:
+                    cfg.execute('DELETE FROM mac_plan')
+                cfg.close()
+                settings=mac_plan.Plan(quantity=1000,only_new=False)
+                with patch('backend.chrome_reader.cooling',return_value=60):
+                    start(None,settings)
+                with self.assertRaises(HTTPException):
+                    start(None,settings)
+                manual=claim()
+                self.assertIn('-manual-',manual['ref'])
+                self.assertFalse(manual['plan']['only_new'])
+                self.assertIsNone(claim()['task'])
+                record['ref']=manual['ref']
+                bundle.write_text(json.dumps(record))
+                ack=run('127.0.0.1',pin,state,port,bundle=bundle,key=manual['ref'],
+                        sha256=hashlib.sha256(bundle.read_bytes()).hexdigest(),scheduled=True)
+                self.assertEqual(ack['record_count'],1000)
+                self.assertEqual(claim()['note'],'计划已停用')
+                for path in ('tasks/claim','tasks/result','blocks'):
+                    self.assertEqual(status(path),401)
+                ref='mac-hd-20000101-list'
+                with sqlite3.connect(state/'bridge.db') as cfg:
+                    cfg.execute("INSERT INTO mac_runs VALUES(?,?,1,'已领取')",(ref,time.time()))
+                cfg.close()
+                def checks(post):
+                    report=dict(ref=ref,platform='hd',reason='429')
+                    first=post('blocks',report)
+                    self.assertFalse(first['duplicate'])
+                    self.assertEqual(first['cooldown_seconds'],0)
+                    self.assertFalse((state/'cooldown.json').exists())
+                    self.assertTrue(post('blocks',report)['duplicate'])
+                    self.assertFalse(post('mac/beat')['stop'])
+                    self.assertIsNone(post('tasks/claim')['detail_budget'])
+                    post('blocks',dict(report,ref=plan['ref']),expected=409)
+                    with patch('backend.chrome_reader.cooling',return_value=0):
+                        beat=post('mac/beat')
+                        self.assertFalse(beat['stop'])
+                        self.assertIsNone(beat['detail_budget'])
+                run('127.0.0.1',pin,state,port,worker=checks)
                 db.execute("INSERT INTO node_state VALUES('mac-mini',0)")
                 db.commit()
                 self.assertEqual(status('claim/mock'),403)

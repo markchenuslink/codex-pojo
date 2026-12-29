@@ -1,4 +1,6 @@
 """Single-flight local transport for the installed Chrome extension."""
+from contextlib import ExitStack
+from threading import Lock
 import json
 import random
 import secrets
@@ -17,6 +19,7 @@ GAP = (8, 12)          # 同一站点两页之间的随机间隔（秒）
 COOLDOWN = 60 * 60     # 受限后同站点暂停访问的时长（秒）
 COOLDOWN_FILE = Path(__file__).resolve().parent.parent / ".collector-cooldown.json"
 _last = {}
+_channel = Lock()
 
 
 def site_of(kind):
@@ -94,7 +97,29 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def request(kind, url):
+class ListingForbidden(AccessBlocked):
+    """An explicit HTTP 403 on the main listing document."""
+
+
+class TemporaryReadError(ValueError):
+    pass
+
+
+def request(kind, url, *, transport=None):
+    with _channel:
+        for attempt in range(2):
+            try:
+                return _request(kind, url, transport or exchange)
+            except (ListingForbidden, TemporaryReadError, TimeoutError, ConnectionResetError) as exc:
+                if kind != "hd":
+                    raise
+                if attempt:
+                    if isinstance(exc, ListingForbidden):
+                        raise AccessBlocked("访问受限：HD 列表重载后仍返回 HTTP 403，已停止采集") from exc
+                    raise ValueError(f"HD 列表重载后仍失败，已停止采集：{exc}") from exc
+
+
+def _request(kind, url, transport):
     parsed = urlsplit(url)
     host = "www.homedepot.com" if kind.startswith("hd") else "www.lowes.com"
     paths = {"hd":("/b/","/s/"),"lowes":("/pl/","/search"),"hd_detail":("/p/",),"lowes_detail":("/pd/",)}
@@ -108,9 +133,13 @@ def request(kind, url):
     if kind.endswith("_detail"):
         pacing.spend(site)
     try:
-        return exchange(kind, url, parsed)
+        return transport(kind, url, parsed)
+    except ListingForbidden:
+        raise
     except AccessBlocked:
-        block(site)
+        # HD stops the failed job; don't lock unrelated lists, details or nodes.
+        if site != "hd":
+            block(site)
         pacing.denied(site)
         raise
     finally:
@@ -137,17 +166,26 @@ def exchange(kind, url, parsed):
         while server.result is None:
             server.handle_request()
             if time.monotonic()-started > (155 if server.claimed else 50):
-                raise ValueError("Chrome 页面超时，保留断点" if server.claimed else
-                                 "未连接普通 Chrome，请打开浏览器并启用前台分层采集扩展")
+                if server.claimed:
+                    raise TemporaryReadError("Chrome 页面超时，保留断点")
+                raise ValueError("未连接普通 Chrome，请打开浏览器并启用前台分层采集扩展")
         data = server.result
         if data.get("blocked"):
+            if kind == "hd" and data.get("error") == "HTTP 403" and data.get("challenge") is False:
+                raise ListingForbidden("HD 列表 HTTP 403")
             raise AccessBlocked("Chrome 访问受限或需要验证，已停止 " + str(data.get("error",""))[:100])
         if not isinstance(data.get("result"),dict) or data.get("error"):
-            raise ValueError("Chrome 读取失败 " + str(data.get("error",""))[:160])
+            error = str(data.get("error",""))[:160]
+            if error in ("列表加载不完整，保留断点", "net::ERR_CONNECTION_RESET",
+                          "net::ERR_TIMED_OUT", "net::ERR_CONNECTION_CLOSED"):
+                raise TemporaryReadError(error)
+            raise ValueError("Chrome 读取失败 " + error)
         return data["result"]
 
 
 class ChromeReader(Reader):
+    detail_transport = None
+
     def hd(self,url):
         from backend.competitors import listing_url
         result = request("hd",listing_url(url))
@@ -168,5 +206,62 @@ class ChromeReader(Reader):
         url = item.get("url") or ""
         if not pid.isdigit() or urlsplit(url).path.rstrip("/").split("/")[-1] != pid:
             return {}
-        result = request("hd_detail" if hd else "lowes_detail",url)
+        kind = "hd_detail" if hd else "lowes_detail"
+        result = request(kind,url,transport=self.detail_transport) if self.detail_transport else request(kind,url)
         return result if result.get("id")==pid else {}
+
+
+class HeadlessFocusReader(ChromeReader):
+    """One browser per HD monitoring batch, launched only after the access checks."""
+    def __enter__(self):
+        self.stack = ExitStack()
+        self.context = None
+        return self
+
+    def __exit__(self, *exc):
+        self.stack.close()
+
+    def _context(self):
+        if self.context is None:
+            from playwright.sync_api import sync_playwright
+            engine = self.stack.enter_context(sync_playwright())
+            browser = engine.chromium.launch(channel="chrome", headless=True, timeout=25000)
+            self.stack.callback(browser.close)
+            self.context = browser.new_context()
+            self.stack.callback(self.context.close)
+        return self.context
+
+    def detail_transport(self, kind, url, parsed):
+        from backend.competitors import DETAIL, METRICS
+        from playwright.sync_api import Error, TimeoutError as PageTimeout
+        if kind != "hd_detail":
+            raise ValueError("仅支持 Home Depot 重点监测")
+        try:
+            page = self._context().new_page()
+            try:
+                page.on("popup", lambda popup: popup.close())
+                try:
+                    response = page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                except PageTimeout as exc:
+                    raise TimeoutError("商品详情加载超时") from exc
+                if response and response.status in (401, 403, 429):
+                    raise AccessBlocked(f"主页面访问受限 HTTP {response.status}")
+                if not response or response.status >= 400:
+                    raise ValueError("商品详情页面加载失败")
+                deadline = time.monotonic() + 22
+                while True:
+                    dest = urlsplit(page.url)
+                    if dest.scheme != "https" or dest.netloc != parsed.netloc or not dest.path.startswith("/p/"):
+                        raise AccessBlocked("商品详情跳转异常，访问受限或需要验证")
+                    data = page.evaluate(DETAIL)
+                    if data.get("blocked") or page.evaluate(
+                        r"() => /press & hold|press and hold|verify you are human/i.test(document.body.innerText.slice(0,900))"
+                    ):
+                        raise AccessBlocked("商品详情访问受限或需要验证")
+                    if all(data.get(k) is not None for k in METRICS) or time.monotonic() >= deadline:
+                        return data
+                    page.wait_for_timeout(1000)
+            finally:
+                page.close()
+        except Error as exc:
+            raise ValueError("无头 Chrome 读取失败，已保留断点 " + str(exc)[:140]) from exc

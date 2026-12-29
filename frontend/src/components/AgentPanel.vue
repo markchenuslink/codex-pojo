@@ -2,11 +2,11 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import { user } from '../team'
+import { user,can } from '../team'
 import ProductThumbnail from './ProductThumbnail.vue'
 
 const isAdmin=computed(()=>!user.value||user.value.role==='admin')
-const viewer=computed(()=>user.value?.role==='viewer')
+const viewer=computed(()=>!can('selection'))
 const names:Record<string,string>={hd:'Home Depot',lowes:'Lowe’s'}
 const view=ref<any>(null), advice=ref<any[]>([]), leads=ref<any[]>([]), error=ref(''), busy=ref(false)
 const tab=ref('投入建议'), status=ref('待确认'), leadState=ref('无货源'), leadPage=ref(1), query=ref('')
