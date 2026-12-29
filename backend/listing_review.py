@@ -22,7 +22,14 @@ from PIL import Image
 from pydantic import Field
 
 
-from backend import listing_copy_ai as ai, listing_jobs
+from backend import listing_copy_ai as ai, listing_jobs, listing_rules
+from pydantic import BaseModel
+
+
+class Waiver(BaseModel):
+    text: str=Field(max_length=4000)
+    reason: str=Field(min_length=2,max_length=300)
+
 
 class Reviewed(Edit):
     agents: listing_jobs.Agents | None=None
@@ -30,6 +37,7 @@ class Reviewed(Edit):
     checked: bool=False
     preview: list[object]=Field(default_factory=list)
     corrections: dict[int,str]=Field(default_factory=dict)
+    waivers: dict[str,Waiver]=Field(default_factory=dict)
 
 
 @lru_cache(maxsize=1)
@@ -59,11 +67,13 @@ def scan(urls):
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(4) as pool:
         files=[x for x in pool.map(prepare,enumerate(urls)) if x]
         if not files:
-            return []
+            raise OSError('图片下载失败')       # errors are not cached, so a retry reads again
         script=Path(__file__).with_name('listing_ocr.ps1').read_text().replace('in $args','in ($env:OCR_INPUT -split ";")')
         proc=listing_runtime.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',script],
             env={**os.environ,'OCR_INPUT':';'.join(str(x[1]) for x in files)},capture_output=True,
             timeout=90,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if proc.returncode:
+            raise OSError('图片识别失败')
         lines=[line for line in proc.stdout.decode('utf8').splitlines() if line.strip()]
         result=[]
         for (i,_),line in zip(files,lines):
@@ -86,7 +96,7 @@ def identify(d):
         if m:
             put(key,m.group(1),m.group(0))
     warnings=[]
-    cat=d.get('_kind',d['_category'])
+    cat=listing_rules.kind(d)
     if cat==VANITY:
         try:
             sp=vanity_parser()(dict(d,desc_text=desc,assembled=specs(d)))
@@ -267,7 +277,7 @@ def analyze(r,d,layout):
         key=normalize(label)
         role=copy_key(key)
         value=values[i]
-        limit=120 if role=='title' else 62 if role.startswith('h') else (100 if d['_category']==DOOR else 110) if role.startswith('bullet') else 32767
+        limit=listing_rules.limit(role,listing_rules.kind(d)) if role and role!='summary' else 32767
         source='云仓资料 / 本地记录'
         if i in r.overrides or value!=baseline[i] or (not layout and r.specs.get(i+1)):
             source='原有人工填写'
@@ -298,6 +308,50 @@ def analyze(r,d,layout):
     from backend.listing_assets import audit
     return dict(assets=audit(d,headers,values),fields=fields,warnings=warnings+d['_notes'],images=images,desc=desc[:15000],chars=chars[:10000],
                 copyEvidence=detail,excel=d.get('_headers')==headers)
+
+
+def inspect(r,d,report,versions):
+    """Final copy of one draft against the shared rules. Used by the review page and by export."""
+    values={f['role']:str(r.corrections.get(f['i'],f['value']) or '').strip()
+            for f in report['fields'] if f['role'] and (not f.get('skipped') or f['i'] in r.corrections)}
+    if not values:
+        return dict(values={},issues={},base='')
+    used=[v for v in versions if any(t and v['values'].get(k)==t for k,t in values.items())]
+    base=max(reversed(used),key=lambda v:sum(v['values'].get(k)==t for k,t in values.items()),default=None)
+    main=set(values)
+    if base and base['values'].get('bullet9') and 'bullet9' not in values and 'bullet8' in values:
+        values['bullet9']=base['values']['bullet9']       # delivered on the comparison sheet
+    facts=ai.evidence_for(d,report,r.corrections)
+    found=listing_rules.check(values,listing_rules.kind(d),ai.proof(facts),listing_rules.american(facts['color']),facts['dims'],None,facts['redacted'])
+    def add(k,message):
+        found.setdefault(k,[]).append(('reason',message))
+    if not facts['detail']:
+        add(next(iter(values)),'没有同 SKU 的云仓详情，事实未核对')
+    edited=0
+    for k,text in values.items():
+        if not base or not text or base['values'].get(k)==text:
+            if base and base.get('audit',{}).get(k):
+                add(k,base['audit'][k])
+            continue
+        other=next((v for v in versions if v['values'].get(k)==text),None)
+        if other and k in base['values']:
+            add(k,'取自另一版本，与主表所用版本不一致')
+        else:
+            edited+=1
+    name=base['variant']+' 版' if base else '原表 / 人工'
+    if base and edited:
+        name+=f' · 人工修改 {edited} 项'
+    issues={}
+    for k,entries in found.items():
+        waiver=r.waivers.get(k)
+        released=waiver.reason if waiver and waiver.text.strip()==values[k] else ''
+        issues[k]=[dict(level=level,message=message,released=released if level=='reason' else '') for level,message in entries]
+    return dict(values=values,main=sorted(main),issues=issues,base=name,source=base)
+
+
+def history(r):
+    with closing(sqlite3.connect(product_sheets.DB)) as db:
+        return [json.loads(v) for v, in db.execute('SELECT version FROM listing_copy_history WHERE draft=? AND layout=? ORDER BY rowid',(r.key,r.template_id))]
 
 
 def register_review(app):
@@ -332,6 +386,7 @@ def register_review(app):
         d,layout=load(row)
         current=listing_jobs.resolve_agents(row.agents,copy_only=True)
         report=listing_jobs.enrich(row,analyze(row,d,layout))
+        report['all_fields']=report['fields']
         if report.get('scope'):
             report['requested_roles']=list(listing_jobs.version_plan(report['fields'],listing_jobs.Scope(**report['scope'])))
             if not report['requested_roles']:
@@ -346,6 +401,13 @@ def register_review(app):
     def recognize(r:Reviewed):
         d,layout=load(r)
         return listing_jobs.enrich(r,analyze(r,d,layout))
+
+    @app.post('/api/sheets/review/check')
+    def check_copy(r:Reviewed):
+        d,layout=load(r)
+        report=listing_jobs.enrich(r,analyze(r,d,layout))
+        result=inspect(r,d,report,[*report.get('versions',[]),*history(r)])
+        return dict(issues=result['issues'],base=result['base'])
 
     @app.post('/api/sheets/review/ocr')
     def ocr(r:Reviewed,start:int=0):
@@ -362,7 +424,7 @@ def register_review(app):
             text=re.sub(r'(?<=\d)\s*/\s*(?=\d)', '/',text)
             def suggest(label,value):
                 matches.append(dict(label=label,value=value,image=start+i))
-            if d['_category']==VANITY:
+            if listing_rules.kind(d)==VANITY:
                 if re.search('ceramic (?:basin|sink)',text,re.I):
                     suggest('台盆材质','Ceramic')
                 holes=re.search(r'(4|8)\s*["“”]\s*centerset',text,re.I)
@@ -370,7 +432,7 @@ def register_review(app):
                     suggest('3孔直径',holes[1]+' in. centerset / 3 holes')
                 if re.search('tip.out drawer',text,re.I):
                     suggest('抽屉数量','请核对翻斗抽与普通抽屉是否分开计数')
-            if d['_category']==DOOR:
+            if listing_rules.kind(d)==DOOR:
                 opening=re.search(r'[:：]\s*(\d+(?:\.\d+)?(?: \d+/\d+)?)\s*in\s*access width',text,re.I)
                 if opening:
                     for side in ('Min','Max'):
@@ -399,6 +461,12 @@ def register_review(app):
             report=listing_jobs.enrich(r,analyze(r,d,layout))
             if r.preview!=[f['value'] for f in report['fields']]:
                 raise HTTPException(409,'识别结果已变化，请重新打开审核')
+            versions=[*report.get('versions',[]),*history(r)]
+            final=inspect(r,d,report,versions)
+            for level,hint in (('block','须修改'),('reason','须修改，或填写理由后放行')):
+                held=[(k,x['message']) for k,items in final['issues'].items() for x in items if x['level']==level and not x['released']]
+                if held:
+                    raise HTTPException(422,f"{d['sku']} 有 {len(held)} 项文案{hint}：{held[0][0]} {held[0][1]}")
             values=[None]*len(layout['headers'] if layout else HEADERS.get(d['_category'],GENERIC))
             missing=[]
             for f in report['fields']:
@@ -415,14 +483,12 @@ def register_review(app):
                     missing.append(f['role'])
                 values[i]=v
             d['_review_values']=values
-            d['_versions']=list(report.get('versions',[]))
-            with closing(sqlite3.connect(product_sheets.DB)) as db:
-                d['_versions'].extend(json.loads(v) for v, in db.execute(
-                    'SELECT version FROM listing_copy_history WHERE draft=? AND layout=? ORDER BY rowid',
-                    (r.key,r.template_id)))
+            d['_versions']=versions
+            d['_final']=final
             d['_notes']=report['warnings']+(['缺少 '+', '.join(missing)] if missing else [])
             d['_missing']=[sum(x.startswith(p) for x in missing) for p in ['h','bullet']]
             r.overrides.update(r.corrections)
+            d['_notes'].extend(f"放行 {k}：{x['message']}，理由：{x['released']}" for k,items in final['issues'].items() for x in items if x['released'])
             d['_notes'].extend('人工修改 '+str(i+1)+' 列' for i in r.corrections)
             ready.append((r,d))
         return build(ready,'xlsx',layout)

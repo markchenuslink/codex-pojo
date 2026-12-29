@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { ref } from 'vue'
 import { ArrowDown, ArrowUp, Clock } from '@element-plus/icons-vue'
 const rules=defineModel<Record<string,any>>({required:true})
 const props=defineProps<{busy:boolean,hd?:boolean,hot?:boolean}>()
@@ -29,9 +29,6 @@ const groups:{title:string,fields:Field[]}[]=[
     {key:'new_slots',label:'新品每次入围 ≤',max:200,integer:true},
   ]},
 ]
-const visibleGroups=computed(()=>groups.map(group=>({
-  ...group,fields:group.fields.filter(f=>f.key!=='detail_limit'||!props.hd||!props.hot)
-})))
 const digits=(n:number)=>String(n).padStart(2,'0')
 function setTime(index:number,value:string){
   const parts=rules.value.at.split(':')
@@ -51,12 +48,12 @@ function setTime(index:number,value:string){
       </template>
       <small>本机时间</small>
       <el-button :aria-expanded="open" @click="open=!open">{{open?'收起条件':'入库条件'}}<el-icon class="el-icon--right"><component :is="open?ArrowUp:ArrowDown"/></el-icon></el-button>
-      <el-button type="primary" :disabled="busy||visibleGroups.some(g=>g.fields.some(f=>rules[f.key]==null))" @click="$emit('save')">保存设置</el-button>
+      <el-button type="primary" :disabled="busy||groups.some(g=>g.fields.some(f=>rules[f.key]==null))" @click="$emit('save')">保存设置</el-button>
     </div>
     <div v-if="open" class="panel">
       <div class="intro">近 7 天至少 5 天有效才初筛。定品还需评估利润、库存和竞争，上架由人工确认。</div>
       <div class="groups">
-        <section v-for="group in visibleGroups" :key="group.title">
+        <section v-for="group in groups" :key="group.title">
           <h4>{{group.title}}</h4>
           <div v-for="f in group.fields" :key="f.key" class="field">
             <span>{{f.label}}</span>
@@ -65,7 +62,7 @@ function setTime(index:number,value:string){
         </section>
       </div>
       <details><summary>查看采集规则与受限处理</summary>
-      <small>{{hot?'每天读热门榜（'+(hd?'4 星以上':'第三方卖家')+'，全部及 24/30/36 英寸），自动加入评分和评论达标的非自有品牌款，同款只留一个。近期新出现、评论在增长的商品走新品通道。':'每天读一次详情。'}}评分只作门槛，不要求上涨，但不能下跌。{{hd && hot?'按待测名单逐款补查，不设每日详情数量上限。缺少数据时重试一次，仍失败则跳过该商品。':'详情额度从每天 40 页开始，跑满且没有受限就逐日增加，受限则减半。'}}遇到 403、429 或验证时，系统暂停访问该站点。</small></details>
+      <small>{{hot?'每天读热门榜（'+(hd?'4 星以上':'第三方卖家')+'，全部及 24/30/36 英寸），自动加入评分和评论达标的非自有品牌款，同款只留一个。近期新出现、评论在增长的商品走新品通道。':'每天读一次详情。'}}评分只作门槛，不要求上涨，但不能下跌。详情额度从每天 40 页开始，跑满且没有受限就逐日增加，受限则减半。{{hd && hot?'超出额度的商品改日优先。缺少数据时重试一次，仍失败则跳过该商品。':''}}遇到 403、429 或验证时，系统暂停访问该站点。</small></details>
     </div>
   </div>
 </template>

@@ -181,24 +181,33 @@ async function refreshJobs(){
 }
 const builtinHeaders=ref<Record<string,string[]>>({}),generic=ref<string[]>([])
 const activeHeaders=computed(()=>layout.value?.headers||builtinHeaders.value[group.value]||generic.value)
+const redo=ref(false)
 const scopeDialog=ref(false),batch=ref<any[]>([]),scope=ref<any>(),initialScope=ref<any>()
 const adjustable=computed(()=>[...pending.value,...queued.value])
-function configure(items:any[]){
+function configure(items:any[],again=false){
  if(!items.length)return
+ redo.value=again
  if(!activeHeaders.value.length)return ElMessage.error('无法读取模板列，请刷新后重试')
  batch.value=items.slice()
- initialScope.value=items[0]?.generationScopes?.[layout.value?.id||'builtin']
+ const saved=items[0]?.generationScopes?.[layout.value?.id||'builtin']
+ initialScope.value=saved&&{columns:saved.columns}   // remember columns only: every run starts at one version
  scope.value=undefined
  scopeDialog.value=true
 }
+const isCopy=(label:string)=>/^(title|标题|上架标题|优化后标题|产品名称|productname|总卖点|总|description|产品描述|(h|highlight|hightlight|亮点)[123]|(卖点?|bullet|bulletpoint)[1-9])$/.test(label.toLowerCase().replace(/[\s_-]+/g,''))
 async function enqueue(items:any[],settings:any){
  scopeDialog.value=false
  if(!items.length)return
  busy.value='queue'
  try{
   const id=layout.value?.id||'builtin'
-  const rows=items.map(item=>({...payload(item),scope:settings,corrections:item.reviewChanges?.[id]||{}}))
-  const {data}=await post('review/queue',rows)
+  const again=redo.value
+  const copy=new Set(settings.columns.filter((i:number)=>isCopy(activeHeaders.value[i]||'')))
+  const kept=(item:any)=>Object.fromEntries(Object.entries(item.reviewChanges?.[id]||{}).filter(([i])=>!again||!copy.has(+i)))
+  const rows=items.map(item=>({...payload(item),scope:settings,corrections:kept(item)}))
+  const {data}=await post('review/queue'+(again?'?redo=true':''),rows)
+  if(again)for(const item of items.filter(r=>data.submitted.includes(r.key)))if(item.reviewChanges?.[id])item.reviewChanges[id]=kept(item)
+  redo.value=false
   for(const item of drafts.value.filter(r=>data.submitted.includes(r.key))){item.generationScopes??={};item.generationScopes[id]=settings}
   ElMessage.success('已提交 '+data.count+' 件商品，完成后可逐件审核')
   await refreshJobs()
@@ -238,6 +247,7 @@ async function imported(data:any){
   }
   review.value=true
   chosen.value=[]
+  redo.value=false
   if(data.layout&&data.scope)await enqueue(data.items,data.scope)
   else configure(data.items)
 }
@@ -321,6 +331,7 @@ async function rename(table:any){
     <el-dialog v-model="scopeDialog" title="选择制作列和文案版本" width="min(760px,94vw)" top="7vh" append-to-body destroy-on-close>
       <div>{{batch.length}} 个 SKU · {{layout?.name||template(group)}}</div>
       <ListingAgents v-model:reader="reader" v-model:writer="writer" :model="model" :configured="configured" :disabled="!!busy||!agentsReady"/>
+      <el-alert v-if="redo" type="warning" :closable="false" title="将重新生成并替换现有结果。所选文案列里人工改过的内容会被新文案覆盖，规格列的修改保留。"/>
       <ListingScope v-if="scopeDialog" :headers="activeHeaders" :initial="initialScope" @change="scope=$event"/>
       <template #footer>
        <el-button @click="scopeDialog=false">取消</el-button>
@@ -407,6 +418,7 @@ async function rename(table:any){
          <el-button text type="danger" :disabled="!!busy" @click="control('delete',selected)">删除所选</el-button>
         </template>
         <el-button :icon="Picture" :loading="busy==='images'" :disabled="!!busy||!targets.length" @click="save('images')">下载图包</el-button>
+        <el-button v-if="ready.length" :disabled="!!busy||!agentsReady" @click="configure(ready,true)">重新生成{{selected.length?'所选':''}} ({{ready.length}})</el-button>
         <el-button type="primary" :disabled="!!busy||!ready.length" @click="auditRows(ready)">审核已生成 ({{ready.length}})</el-button>
       </div>
       <el-table :key="project" :data="visible" row-key="key" @selection-change="selected=$event">

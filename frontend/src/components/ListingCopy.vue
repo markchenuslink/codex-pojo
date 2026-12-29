@@ -8,6 +8,8 @@ const provider=ref(props.row.body.agents?.writer||'local'),configured=ref(false)
 const model=ref('gpt-5-mini')
 const show=ref(false),working=ref(''),direction=ref(''),error=ref('')
 const versions=computed(()=>props.row.versions)
+// One version per click. Click again for a different angle.
+const next=computed(()=>['A','B','D','E'].find(k=>!versions.value.some((v:any)=>v.variant===k))||'A')
 const groups=computed(()=>[
  {name:'上架标题',keys:['title']},
  {name:'Highlight',keys:['h1','h2','h3']},
@@ -52,7 +54,7 @@ function take(v:any,keys:string[]){
 </script>
 <template>
  <div class="ai">
-  <el-button type="primary" @click="show=true">AI 文案 · {{working|| (versions.length?'查看 '+versions.length+' 版':'多版本生成')}}</el-button>
+  <el-button type="primary" @click="show=true">AI 文案 · {{working|| (versions.length?'查看 '+versions.length+' 版':'生成文案')}}</el-button>
   <small>标题 · 3 条亮点 · 总卖点 · 9 条分项卖点</small>
  </div>
  <el-dialog v-model="show" append-to-body width="91%" top="4vh" :title="'AI 文案对照 · '+row.item.sku" :close-on-click-modal="false">
@@ -61,9 +63,9 @@ function take(v:any,keys:string[]){
    <el-input class="grow" v-model="direction" maxlength="500" placeholder="优化要求，如突出安装空间、保留开口尺寸" clearable/>
   </div>
   <div class="toolbar">
-   <el-button type="primary" :disabled="!!working||!row.copyEvidence" @click="generate(['A','B'])">生成 A / B 文案</el-button>
+   <el-button type="primary" :disabled="!!working||!row.copyEvidence" @click="generate([next])">{{versions.length?'再生成 1 版':'生成 1 版'}}</el-button>
    <el-button :disabled="!!working||!row.copyEvidence" @click="generate(['C'])">按要求优化为新版</el-button>
-   <span>{{working?working+'中，请稍候…':'A 规格优先 · B 使用场景 · C 安装适配'}}</span>
+   <span>{{working?working+'中，请稍候…':'每次只生成 1 版，需要对比时再点一次'}}</span>
   </div>
   <el-alert v-if="!row.copyEvidence" title="未取得同 SKU 的商品详情，暂不生成新版。请补齐详情后重新导入。" type="warning" :closable="false"/>
   <el-alert v-if="error" :title="error" type="error" :closable="false"/>
@@ -78,7 +80,7 @@ function take(v:any,keys:string[]){
     <div v-for="g in groups.filter(group=>group.keys.some(k=>k in v.values))" :key="g.name">
      <div class="toolbar section"><b>{{g.name}}</b><el-button link type="primary" @click="take(v,g.keys)">采用此组</el-button></div>
      <div v-for="key in g.keys.filter(k=>k in v.values)" :key="key" class="phrase">
-      <span>{{v.values[key]}} <small>({{v.values[key]?.length||0}})</small><em v-if="v.issues[key]">{{v.issues[key]}}</em></span>
+      <span>{{v.values[key]}} <small>({{v.values[key]?.length||0}})</small><em v-if="v.issues[key]">{{v.issues[key]}}</em><small v-if="v.hints?.[key]">建议：{{v.hints[key]}}</small></span>
       <el-button link type="primary" :disabled="!!v.issues[key]||!v.values[key]||!row.fields.some((f:any)=>f.role===key&&!f.skipped)" @click="take(v,[key])">采用</el-button>
      </div>
     </div>

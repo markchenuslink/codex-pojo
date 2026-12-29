@@ -10,11 +10,31 @@ const approved=computed(()=>rows.value.filter(x=>x.checked).length)
 const saving=ref(false)
 const value=(r:any,f:any)=>String(r.changes[f.i]??f.value??'')
 const missing=(r:any,f:any)=>!f.skipped&&!value(r,f).trim()&&f.source!=='导出时嵌入首图'
+const checks=(r:any,f:any)=>f.role&&(!f.skipped||f.i in r.changes)?(r.checks?.[f.role]||[]):[]
+const openChecks=(r:any,f:any)=>checks(r,f).filter((x:any)=>x.level==='block'||x.level==='reason'&&!released(r,f))
+const released=(r:any,f:any)=>{const w=r.waivers[f.role];return !!w&&w.text===value(r,f).trim()&&w.reason.trim().length>1}
+const releasable=(r:any,f:any)=>{const c=checks(r,f);return c.some((x:any)=>x.level==='reason')&&!c.some((x:any)=>x.level==='block')}
+function release(r:any,f:any,reason:string){r.waivers[f.role]={text:value(r,f).trim(),reason};r.checked=false}
+const waivers=(r:any)=>Object.fromEntries(Object.entries(r.waivers).filter(([,w]:any)=>w.reason.trim().length>1))
+const body=(r:any)=>({...r.body,corrections:r.changes,waivers:waivers(r)})
+async function verify(r:any){
+ const id=r.checkId=(r.checkId||0)+1
+ const {data}=await props.post('review/check',body(r))
+ if(id===r.checkId){r.checks=data.issues;r.base=data.base;r.stale=false}
+}
+let pendingCheck:number|undefined
+function recheck(r:any){
+ r.stale=true
+ window.clearTimeout(pendingCheck)
+ pendingCheck=window.setTimeout(()=>verify(r).catch(()=>{}),700)
+}
 function problem(r:any,f:any){
  if(f.skipped&&!(f.i in r.changes))return ''
  const s=value(r,f)
  if(s.length>f.limit)return '超出字符上限'
  if(f.role==='title'&&!s.trim())return '标题必填'
+ const held=openChecks(r,f)[0]
+ if(held)return held.message+(held.level==='reason'?'。请修改，或填写理由放行':'。必须修改')
  if(f.label==='Drain Pipe'&&r.item.category==='Bathroom Vanities'&&!['Y','N','N/A'].includes(s))return '请填 Y、N 或 N/A'
  return ''
 }
@@ -31,6 +51,7 @@ function update(r:any,f:any,v?:string){
  if(v===undefined)delete r.changes[f.i]
  else r.changes[f.i]=v
  r.checked=false
+ recheck(r)
 }
 function go(i:number){
  index.value=i;mode.value='全部';search.value=''
@@ -46,7 +67,9 @@ function start(items:any[],template:string){
   item.reviewChanges[id]??={}
   item.copyVersions??={}
   item.copyVersions[id]??=[]
-  return {item,body,versions:item.copyVersions[id],changes:item.reviewChanges[id],fields:[],checked:false,lines:[],matches:[],read:0}
+  item.copyWaivers??={}
+  item.copyWaivers[id]??={}
+  return {item,body,versions:item.copyVersions[id],changes:item.reviewChanges[id],waivers:item.copyWaivers[id],checks:{},base:'',fields:[],checked:false,lines:[],matches:[],read:0}
  })
  open.value=true
  go(0)
@@ -57,7 +80,9 @@ async function identify(r:any){
  try{
   const {data}=await props.post('review/identify',r.body)
   const {versions=[],...report}=data
-  Object.assign(r,report,{loaded:true})
+  Object.assign(r,report)
+  await verify(r)
+  r.loaded=true
   if(data.automatic){
    r.versions=[...versions,...r.item.copyVersions[r.body.template_id||'builtin']]
    r.next=-1
@@ -91,8 +116,9 @@ function adopt(r:any,values:Record<string,string>){
  for(const f of r.fields)if(!f.skipped&&f.role&&values[f.role])update(r,f,values[f.role])
  mode.value='文案';search.value=''
 }
-function approve(){
+async function approve(){
  const r=active.value
+ try{await verify(r)}catch{return ElMessage.error('文案检查失败，请检查服务后重试')}
  if(issues(r)){mode.value='全部';search.value='';return ElMessage.warning('请先处理标红的字段')}
  r.checked=true;r.paused=true
  const next=rows.value.findIndex(x=>!x.checked)
@@ -102,7 +128,7 @@ async function save(){
  if(approved.value!==rows.value.length)return
  saving.value=true
  try{
-  const payload=rows.value.map(r=>({...r.body,checked:r.checked,corrections:r.changes,preview:r.fields.map((f:any)=>f.value)}))
+  const payload=rows.value.map(r=>({...body(r),checked:r.checked,preview:r.fields.map((f:any)=>f.value)}))
   const {data}=await props.post('review/export',payload,true)
   const a=document.createElement('a')
   a.href=URL.createObjectURL(data);a.download=name.value+'_'+payload.length+'SKU_'+Date.now()+'.xlsx';a.click()
@@ -122,7 +148,7 @@ async function save(){
     <el-select :model-value="index" @change="go" style="width:270px" filterable>
      <el-option v-for="(r,i) in rows" :key="r.item.key" :label="(i+1)+' · '+r.item.sku+(r.checked?'  ✓ 已审核':'  待审核')" :value="i"/>
     </el-select>
-    <b>{{name}}</b><span>已确认 {{approved}} / {{rows.length}}</span>
+    <b>{{name}}</b><span v-if="active.base">主表文案 · {{active.base}}</span><span>已确认 {{approved}} / {{rows.length}}</span>
     <el-button :disabled="!index" @click="go(index-1)">上一个</el-button><el-button :disabled="index===rows.length-1" @click="go(index+1)">下一个</el-button>
    </div>
    <div class="work" v-loading="active.loading" :key="active.item.key">
@@ -178,6 +204,8 @@ async function save(){
         <el-input type="textarea" :autosize="{minRows:1,maxRows:8}" :model-value="value(active,f)" @input="(v:string)=>update(active,f,v)" :placeholder="missing(active,f)?'待核对，可留空':f.source"/>
         <small v-if="f.limit<32767">{{value(active,f).length}} / {{f.limit}}</small>
         <strong>{{problem(active,f)}}</strong>
+        <small v-for="c in checks(active,f).filter((x:any)=>x.level==='hint')" :key="c.message">建议：{{c.message}}</small>
+        <el-input v-if="releasable(active,f)" size="small" maxlength="300" placeholder="放行理由，如：说明书第 3 页写明承重 90 lb" :model-value="active.waivers[f.role]?.text===value(active,f).trim()?active.waivers[f.role].reason:''" @input="(v:string)=>release(active,f,v)"/>
         <el-button link type="primary" v-if="f.i in active.changes" @click="update(active,f)">还原识别值</el-button>
        </div>
       </div>

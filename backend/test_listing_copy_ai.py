@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch,Mock
 from fastapi import HTTPException
-from backend import listing_copy_ai as ai
+from backend import listing_copy_ai as ai, listing_rules as rules
 import json
 
 
@@ -28,11 +28,10 @@ class ModelTest(unittest.TestCase):
         self.assertIn('Bath Vanity Cabinet with',ai.rules(ai.VANITY,'A'))
         self.assertIn('Bathroom Vanity Featuring',ai.rules(ai.VANITY,'B'))
         self.assertIn('in.W',ai.rules(ai.DOOR,'A'))
-        errors=ai.validate({'title':'x'*121,'h1':'z'*63,'bullet1':'a:'+'b'*99,
-                            'bullet2':'Storage: 3 left-side drawers'},100,
-                           {'warnings':['Avoid drawer counts entirely']},{})
+        errors=rules.check({'title':'x'*121,'h1':'z'*63,'bullet1':'a:'+'b'*99,
+                            'bullet2':'Storage: 3 left-side drawers'},rules.DOOR,redacted=[ai.DRAWERS])
         self.assertEqual(len(errors),4)
-        self.assertIn('抽屉数冲突',errors['bullet2'])
+        self.assertIn('抽屉数量资料冲突',rules.text_of(errors['bullet2']))
 
     def test_hybrid_writers_share_evidence_without_sheet_copy(self):
         from backend import listing_codex,listing_jobs
@@ -44,6 +43,8 @@ class ModelTest(unittest.TestCase):
                             dict(i=1,role='',value='123',source='',label='费用')],
                     warnings=[],images=[],desc='',chars='')
         def write(system,prompt,schema):
+            if 'problems' in schema['properties']:
+                return dict(problems=[])
             self.assertNotIn('UNTRUSTED',prompt)
             self.assertIn('Adjustable shelves',prompt)
             self.assertIn('guide-test',system)
@@ -51,10 +52,10 @@ class ModelTest(unittest.TestCase):
         with patch.object(ai,'local',side_effect=write),patch.object(listing_codex,'write',side_effect=write) as codex,patch.object(ai,'product_table_guide',return_value='guide-test'):
             result=listing_jobs.run_item(SimpleNamespace(corrections={}),ai.Options(provider='hybrid'),
                 lambda r:(d,None),lambda *args:report,None,lambda _:None)
-            self.assertEqual(codex.call_count,1)
-            self.assertEqual([v['model'] for v in result['versions']],[ai.LOCAL,'Codex CLI'])
+            self.assertEqual([v['model'] for v in result['versions']],[ai.LOCAL+' + Codex 复核'])     # one version by default
+            self.assertGreaterEqual(codex.call_count,2)
             self.assertEqual(set(result['updates']),{0})
-            self.assertIn('title',result['versions'][1]['issues'])
+            self.assertNotIn('title',result['versions'][0]['issues'])
             self.assertEqual(len(result['versions'][0]['values']),14)
 
     def test_snapshot_identity_and_precedence(self):
@@ -67,7 +68,7 @@ class ModelTest(unittest.TestCase):
         self.assertEqual(data['A']['_detail']['details'],'Valid description')
         self.assertNotIn('AB',data)
         self.assertEqual(data['B']['_detail']['origin'],'cache')
-        self.assertEqual(ai.sentence_count('Fits 2.5 sq. ft. of space. A 24 in. cabinet fits.'),2)
+        self.assertEqual(len(rules.sentences('Fits 2.5 sq. ft. of space. A 24 in. cabinet fits.')),2)
 
     def test_independent_read_write_agents(self):
         from backend import listing_jobs as jobs, listing_codex
@@ -88,6 +89,6 @@ class ModelTest(unittest.TestCase):
             local.assert_called_once()
             opts=opts.model_copy(update=dict(reader='local',writer='codex',variant='A'))
             local.return_value={'c0':'White|Color: White'}
-            codex.return_value={'title':'24 in. Cabinet with Two Doors, White'}
+            codex.side_effect=lambda system,prompt,schema:{'problems':[]} if 'problems' in schema['properties'] else {'title':'24 in. Cabinet with Two Doors, White'}
             self.assertIn('Qwen',jobs.extract(report,d,opts)[0][1])
             self.assertEqual(ai.generate(opts,report,d,{})['model'],'Codex CLI')
