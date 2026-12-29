@@ -21,3 +21,5 @@ POST /v1/hd-trials 使用 Bearer 凭证、Content-Type application/json、Idempo
     .venv/bin/python -m mac.plan_worker HOST PIN
 
 HOST 是中央服务的 Tailscale IPv4，PIN 是已核实的 SHA-256 证书指纹。保持进程运行，每分钟检查一次计划。使用已有采集后端，不执行任意命令。计划默认为关闭，Windows 时间达到执行时刻后，允许当日补领一次。两台机器都应停用同类本机列表计划。中央冷却、同日拦截、平台忙碌或无法确认中央状态时不下发。采集中停用计划仅影响后续任务。中断进程后当天不会自动重采。上传失败后本地 pending-hd.json 在下次轮询时重试，原始采集记录保留在 Mac 后端。结果存入独立复核表。采集提示词不作为脚本执行。
+
+Mac 每天最多读 6 个列表页（mac/plan_worker.py 的 MAX_PAGES），读满即暂停并回传。遇到 403 时先上报“受限停止”，让中央进入冷却，再把已采到的商品以 partial- 开头的编号传入复核表。不要靠缩短间隔或换机器补量，数量不够时用多天累积。

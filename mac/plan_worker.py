@@ -10,6 +10,28 @@ import requests
 from mac.bridge_check import run
 
 
+MAX_PAGES = 6          # 实测连续读 10 多页就会被 403，每天读到这里就收工
+
+
+def bundle(ident, row, api, mode='scheduled'):
+    records=api(f'items?job={ident}')
+    if not records:
+        return None
+    return dict(schema='pojo-hd-trial-v1',node_id='mac-mini',platform='hd',category='bathroom-vanities',
+                mode=mode,local_job=ident,local_state=row['state'],records=records,
+                collected_at=datetime.now(timezone.utc).isoformat())
+
+
+def deliver(data, post, upload):
+    """Report first so that Windows starts its cooldown, then send whatever was collected."""
+    if 'outcome' in data:
+        post('mac/outcome',dict(ref=data['ref'],state=data['outcome']))
+        if data.get('partial'):
+            upload('partial-'+data['ref'],json.dumps(data['partial'],ensure_ascii=False).encode('utf8'))
+    else:
+        upload(data['ref'],None)
+
+
 def collect(job, api, sleep=time.sleep):
     cfg=job['plan']
     status=api('status')
@@ -20,6 +42,7 @@ def collect(job, api, sleep=time.sleep):
         return '未启动'
     ident=api('jobs',dict(provider='chrome',quantity=cfg['quantity'],max_minutes=cfg['minutes'],
                           daily=False,only_new=cfg['only_new']))['id']
+    asked=False
     while True:
         sleep(15)
         status=api('status')
@@ -32,15 +55,17 @@ def collect(job, api, sleep=time.sleep):
                     api(f'jobs/{ident}/pause',{})
                 except requests.RequestException:
                     pass
-            return '受限停止'
+            try:
+                partial=bundle(ident,row,api,'partial')
+            except (requests.RequestException,ValueError):
+                partial=None
+            return dict(outcome='受限停止',partial=partial) if partial else '受限停止'
+        if not asked and row['state']=='采集中' and (row.get('quality') or {}).get('attempts',0)>=MAX_PAGES:
+            api(f'jobs/{ident}/pause',{})
+            asked=True
         if row['state'] not in ('采集中','暂停中','运行中'):
             break
-    records=api(f'items?job={ident}')
-    if not records:
-        return row['state'] if row['state'] in ('失败','已暂停') else '无数据'
-    return dict(schema='pojo-hd-trial-v1',node_id='mac-mini',platform='hd',category='bathroom-vanities',
-                mode='scheduled',local_job=ident,local_state=row['state'],records=records,
-                collected_at=datetime.now(timezone.utc).isoformat())
+    return bundle(ident,row,api) or (row['state'] if row['state'] in ('失败','已暂停') else '无数据')
 
 
 def main():
@@ -79,10 +104,16 @@ def main():
             tmp.replace(pending)
         raw=pending.read_bytes()
         data=json.loads(raw)
-        if 'outcome' in data:
-            post('mac/outcome',dict(ref=data['ref'],state=data['outcome']))
-        else:
-            run(args.host,args.pin,folder,bundle=pending,key=data['ref'],sha256=hashlib.sha256(raw).hexdigest())
+        def upload(key, body):
+            if body is None:
+                source,content=pending,raw
+            else:
+                source,content=folder/'partial-hd.json',body
+                source.write_bytes(content)
+            run(args.host,args.pin,folder,bundle=source,key=key,sha256=hashlib.sha256(content).hexdigest())
+            if body is not None:
+                source.unlink()
+        deliver(data,post,upload)
         pending.unlink()
 
     while True:
