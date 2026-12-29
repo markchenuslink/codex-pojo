@@ -47,9 +47,10 @@ class TemplateTest(unittest.TestCase):
         with self.assertRaises(HTTPException):
             self.routes['save'](layout)
         self.edit.template_id=saved['id']
+        self.edit.title='30 in. Cabinet, Black'
         self.edit.overrides={3:'黑色',4:'白色',5:'=1+2'}
         export=self.routes['{kind}']
-        expected=['ABC1','New title',None,'黑色','白色','=1+2']
+        expected=['ABC1','30 in. Cabinet, Black',None,'黑色','白色','=1+2']
         self.assertEqual(export('fields',[self.edit]),expected)
         async def read(response):
             return b''.join([block async for block in response.body_iterator])
@@ -62,6 +63,10 @@ class TemplateTest(unittest.TestCase):
         with self.assertRaises(HTTPException):
             self.routes['export']([review])
         review.checked=True
+        with self.assertRaises(HTTPException) as held:      # no GIGA detail, needs a written reason
+            self.routes['export']([review])
+        self.assertIn('没有同 SKU 的云仓详情',held.exception.detail)
+        review=Reviewed(**dict(review.model_dump(),waivers={'title':dict(text='30 in. Cabinet, Black',reason='已对照说明书')}))
         out=asyncio.run(read(self.routes['export']([review])))
         result=load_workbook(io.BytesIO(out))['选用表']
         self.assertEqual([c.value for c in result[3]],expected)
@@ -86,9 +91,9 @@ class TemplateTest(unittest.TestCase):
             dict(values={},issues={}),dict(values={},issues={})],read=0,lines=[],matches=[])
         with patch.object(jobs,'run_item',return_value=generated) as run:
             self.routes['queue']([row])
-            jobs.worker.join(5)
+            jobs.join(5)
             self.routes['queue']([row])
-            jobs.worker.join(5)
+            jobs.join(5)
             self.assertEqual(run.call_count,1)
         self.assertEqual(self.routes['progress'](jobs.Jobs(keys=['1']))['1']['status'],'完成')
         self.assertEqual(self.routes['identify'](row)['fields'][1]['value'],'Wall Mounted')
@@ -125,7 +130,7 @@ class TemplateTest(unittest.TestCase):
             return dict(sequence=len(calls))
         row=Reviewed(**self.edit.model_dump())
         control=self.routes['control']
-        with patch.object(jobs,'run_item',side_effect=run):
+        with patch.object(jobs,'WORKERS',1),patch.object(jobs,'run_item',side_effect=run):
             self.routes['queue']([row])
             self.assertTrue(started.wait(3))
             self.routes['queue']([row.model_copy(update={'key':'2'})])
@@ -135,7 +140,7 @@ class TemplateTest(unittest.TestCase):
             self.assertEqual(status['2']['status'],'排队中')
             control(jobs.Control(keys=['1'],action='resume'))
             release.set()
-            jobs.worker.join(5)
+            jobs.join(5)
             self.assertEqual(calls.count('1'),2)
             self.assertEqual(calls.count('2'),1)
             with closing(jobs.connect()) as db:
@@ -158,7 +163,7 @@ class TemplateTest(unittest.TestCase):
             self.assertTrue(started.wait(3))
             self.routes['control'](jobs.Control(keys=['1'],action='delete'))
             release.set()
-            jobs.worker.join(5)
+            jobs.join(5)
         with closing(jobs.connect()) as db:
             self.assertEqual(db.execute('SELECT id FROM drafts').fetchall(),[('2',)])
             self.assertFalse(db.execute('SELECT * FROM listing_copy_history').fetchall())

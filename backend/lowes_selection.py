@@ -1,5 +1,5 @@
 """Read-only GIGA supply and Lowe's-only peer comparisons."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 import json
 from pathlib import Path
@@ -8,25 +8,17 @@ import sqlite3
 from urllib.parse import unquote, urlsplit
 
 from functools import lru_cache
-from backend import market_scope as scope, matching, profit, stock_trend, agent_store
+from backend import market_scope as scope, matching, traits, profit, stock_trend, agent_store
 from backend import hot as leaders
 
 GIGA = Path(__file__).resolve().parent.parent / 'data.db'
 
 
 def title_spec(text):
-    words=set(re.findall(r'[a-z0-9]+',text))-set('and with the for set pack inch inches from this that into'.split())
-    words={w.rstrip('s') for w in words if len(w)>2 and not w.isdigit()}
-    sizes=set(re.findall(r'(?<![\d.])(\d+(?:\.\d+)?)\s*[- ]?(?:in(?:ch(?:es)?)?\b|")',text))
-    colors=words & set('black white gray grey green blue gold chrome walnut brown ivory beige silver red bronze'.split())
-    attrs={'word:'+v:v for v in words-colors}
-    attrs.update({'color:'+v:v for v in colors})
-    attrs.update({'size:'+str(float(v)):v for v in sizes})
+    name=scope.category()
     light=matching.light_of(text) if re.search(r'\bfans?\b',text) else None
-    if light: attrs['light:'+light]=light
-    mirror='含镜' if matching.mirror_of(text)=='含' else '不含镜'
-    if not re.search(r'mirror',scope.category(),re.I): attrs['mirror:'+mirror]=mirror
-    return dict(width=None,source='商品标题',attrs=attrs,generic=True)
+    return dict(width=None,source='商品标题',words=traits.words(text),generic=True,
+                attrs=traits.read(text,name,light,matching.mirror_of(text)))
 
 
 def spec(row):
@@ -52,7 +44,7 @@ def parse(title,url,category):
     attrs = {**extra,**attrs,'mirror':mirror}
     if re.search(r'single (?:and|or|/) double',title): attrs.pop('sink',None)
     elif 'sink' not in attrs and width and width<=42 and attrs.get('top')=='yes': attrs['sink']='single'  # 42 寸以内放不下双盆
-    return dict(width=width,source=source,attrs=attrs)
+    return dict(width=width,source=source,attrs=attrs,looks=matching.looks(title))
 
 
 def known(detail):
@@ -79,17 +71,21 @@ def supply():
 
 def compare(a,b,hard=matching.HARD):
     if not a.get('generic'): return matching.compare(a,b,hard)
+    return traits.compare(a,b,hard is matching.HARD,scope.category())
+
+
+def blockers(a,b):
+    if not a.get('generic'): return matching.blockers(a,b)
     x,y=a['attrs'],b['attrs']
-    # Colour separates sources but not competitors.
-    for prefix in ('size:','light:','mirror:')+(('color:',) if hard is matching.HARD else ()):
-        left={k for k in x if k.startswith(prefix)}
-        right={k for k in y if k.startswith(prefix)}
-        if left and right and left.isdisjoint(right): return None
-    common={k for k in x.keys() & y.keys() if not k.startswith('mirror:')}
-    total=sum(not k.startswith('mirror:') for k in (*x,*y))
-    unknown=[name for prefix,name in (('size:','尺寸'),('color:','颜色'),('light:','灯具'))
-             if any(k.startswith(prefix) for k in x)!=any(k.startswith(prefix) for k in y)]
-    return dict(score=round(200*len(common)/max(1,total)),matches=sorted({x[k] for k in common}),differences=[],unknown=unknown)
+    return [(traits.LABELS[k],traits.label(k,x[k]),traits.label(k,y[k])) for k in traits.conflicts(x,y) if k in traits.HARD]
+
+
+def describe(base):
+    """Short spec for people, such as '36 英寸 · 单盆 · 白色'."""
+    x=base['attrs']
+    if base.get('generic'): return ' · '.join(traits.label(k,x[k]) for k in ('kind','size','bed','lights','load') if k in x)
+    names=dict(single='单盆',double='双盆',no='不带台面',**matching.COLOR_NAMES)
+    return ' · '.join(([f"{base['width']:g} 英寸"] if base['width'] else [])+[names[x[k]] for k in ('sink','top','color') if x.get(k) in names])
 
 
 def catalog(db):
@@ -102,6 +98,12 @@ def rated(p):
 
 
 def model_key(text): return re.sub(r'[^a-z0-9]','',(text or '').lower())
+
+
+def public(base):
+    """Specs hold sets for fast comparison; pages and stored evidence need plain JSON."""
+    if not base.get('generic'): return {k:v for k,v in base.items() if k!='looks'}
+    return dict(width=None,source=base['source'],generic=True,attrs={k:traits.label(k,v) for k,v in base['attrs'].items()})
 
 
 class Market:
@@ -145,19 +147,61 @@ class Market:
             if verdict and verdict['verdict']=='不同款': continue
             match=compare(base,detail)
             accepted=bool(verdict and verdict['verdict'] in ('同款','相似款'))
-            if not accepted and not (match and match['score']>=65 and len(match['matches'])>=2): continue
+            # 分数低只说明标题写得少。没有已知冲突、至少一项相符的交给看图判断，不直接丢掉
+            sure=bool(match and match['score']>=65 and len(match['matches'])>=2)
+            if not accepted and not sure and not (match and match['score']>=45 and match['matches']): continue
             match=match or dict(score=0,matches=[],differences=['标题规格不符，按图片认定'],unknown=[])
             if p['stock']<rules.min_stock:
                 low+=1
                 continue
             money=profit.margin(price,p,self.costs,detail['width'] or base['width'])
-            check=not accepted and any(k in match['unknown'] for k in ('柜色','台面材质','安装','颜色','灯具','尺寸'))
-            found.append(dict(**p,**match,width=detail['width'],profit=money,viable=bool(money and money['viable']),needs_check=check,
+            check=not accepted and (not sure or any(k in match['unknown'] for k in ('柜色','台面材质','安装','颜色','灯具','尺寸','类型','床型')))
+            if not accepted and not sure and not match['unknown']: match=dict(match,unknown=['款式'])
+            found.append(dict(**p,**match,alike=round(matching.alike(base,detail),2),width=detail['width'],profit=money,viable=bool(money and money['viable']),needs_check=check,
                               verdict=verdict and {k:verdict[k] for k in ('verdict','reason','source')}))
         rank={'同款':0,'相似款':1}
-        found.sort(key=lambda p:(not p['viable'],rank.get((p['verdict'] or {}).get('verdict'),2),p['needs_check'],-p['score'],
+        found.sort(key=lambda p:(not p['viable'],rank.get((p['verdict'] or {}).get('verdict'),2),p['needs_check'],-p['score'],-p['alike'],
                                  -(p['profit'] or {}).get('profit',-1e9),p['sku']))
         return found,low
+
+    def explain(self,item,base,price,state,best,rules):
+        """Say what is missing, and show the closest sources with the facts that differ."""
+        near,sized,reasons,refused=[],0,Counter(),0
+        for p,d in self.stock:
+            verdict=self.verdicts.get((item['id'],p['sku']))
+            if verdict and verdict['verdict']=='不同款':
+                refused+=1
+                continue
+            why=blockers(base,d)
+            if any(w[0] in ('宽度','尺寸','床型','承重') for w in why) or base.get('generic') and not compare(base,d) and not why: continue
+            if not base.get('generic') and not (base['width'] and d['width']): continue
+            sized+=1
+            for w in why: reasons[w[0]]+=1
+            near.append((len(why),-p['stock'],p['sku'],p,d,why))
+        near.sort(key=lambda x:x[:3])
+        closest=[]
+        for _,_,_,p,d,why in near[:40]:
+            money=profit.margin(price,p,self.costs,d['width'] or base['width'])
+            closest.append(dict(sku=p['sku'],name=p['name'],image_url=p.get('image_url'),cost=p['cost'],stock=p['stock'],
+                                profit=money and money['profit'],blockers=[dict(name=n,want=a,have=b) for n,a,b in why]))
+        closest.sort(key=lambda p:(len(p['blockers']),-(p['profit'] or -1e9)))
+        size=describe(base)
+        if state=='规格不足': code,text='规格不足','平台标题没写清尺寸或款式，无法自动匹配'
+        elif state=='库存不足': code,text='库存不足',f'有相符货源，但库存都低于 {rules.min_stock} 件'
+        elif state=='无利润':
+            code='不赚钱'
+            text=f"平台卖 ${price:.0f}，最合适的货源保本价要 ${best['profit']['break_even']:.0f}" if best and best['profit'] else '平台没有价格，算不出利润'
+        elif not sized and refused: code,text='看图不符',f'规格相符的 {refused} 款货源，看图后都不是同款'
+        elif not sized: code,text='缺尺寸',f'云仓没有这个规格的现货（{size}）' if size else '云仓没有这个规格的现货'
+        elif near and not near[0][0] and base['attrs'].get('top')=='no':
+            code,text='差台面','这是不带台面的柜体，云仓同尺寸货源没有写明不带台面的'
+        elif near and not near[0][0]:
+            code='信息不足' if not refused else '看图不符'
+            text=f'{refused} 款货源看图后都不是同款，其余标题信息太少' if refused else '有同尺寸货源，但标题写明的相同点太少，需要看图'
+        else:
+            name=reasons.most_common(1)[0][0]
+            code,text='差'+name,f'同尺寸有 {sized} 款，但{name}都对不上' if reasons[name]==sized else f'同尺寸有 {sized} 款，主要差在{name}'
+        return dict(code=code,text=text,near=closest[:3])
 
     def evaluate(self,item,rules,reference):
         price=reference.get('price')
@@ -194,7 +238,8 @@ class Market:
         elif best: state='无利润'
         elif low: state='库存不足'
         else: state='无货源' if enough else '规格不足'
-        return dict(spec=base,pressure=pressure,peers=len(peers),similar=len(hits),variants=variants,low_stock=low,state=state,
+        why=None if state in ('可做','待核图') else self.explain(item,base,price,state,best,rules)
+        return dict(spec=public(base),label=describe(base),why=why,pressure=pressure,peers=len(peers),similar=len(hits),variants=variants,low_stock=low,state=state,
                     matched=len(found),examples=hits[:3],offers=offers)
 
 

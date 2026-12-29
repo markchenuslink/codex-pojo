@@ -342,6 +342,10 @@ app.include_router(hd_router)
 from backend import lowes, market_scope
 from backend.agent import router as agent_router
 app.include_router(agent_router)
+from backend.library import router as library_router
+app.include_router(library_router)
+from backend.category_plan import router as category_router
+app.include_router(category_router)
 app.include_router(lowes.routes,prefix='/api/hd/categories',dependencies=[Depends(market_scope.dependency('hd'))])
 
 @app.get('/api/bathroom-vanities/attributes')

@@ -361,7 +361,7 @@ def rotate_details(entries,last):
 def plan_details(db,cp):
     """Queue today's detail pages by priority, within the site's adaptive allowance."""
     from backend.hd_selection import product, rules as stored
-    from backend import funnel
+    from backend import funnel, pacing
     plan = get_plan(db)
     rules = stored(plan)
     members = json.loads(plan.members)
@@ -385,13 +385,16 @@ def plan_details(db,cp):
             funnel.remember('hd',CATEGORY,pool[pid],result)
         entries.append(dict(id=pid,manual=members[pid]=='手动',state=state,days=set(days)))
     active = [e for e in entries if e['manual'] or e['state'] is None or e['state'] in funnel.READY]
-    ids = [e['id'] for e in rotate_details(active,last)]
+    ranked = [e['id'] for e in rotate_details(active,last)]
+    left = pacing.status('hd',rules.detail_limit)['left']
+    ids,over = ranked[:left],ranked[left:]
     idle = len(entries)-len(active)
     notes = {e['id']:e['state']+'，跳过补查' for e in entries
              if not e['manual'] and e['state'] is not None and e['state'] not in funnel.READY}
     notes.update(dict.fromkeys(ids,'等待补查'))
+    notes.update(dict.fromkeys(over,'超出今日额度，改日优先'))
     cp.update(detail_notes=notes)
-    cp.update(pending=ids,size=len(ids),skipped=0,idle=idle,measured=measured,
+    cp.update(pending=ids,size=len(ids),skipped=len(over),idle=idle,measured=measured,
               missing=[p for p in members if p not in pool])
 
 
@@ -586,6 +589,7 @@ def collect_details(db,row,cp,items,store,session,tab):
     if 'added' in cp:
         row.error=(f"热款榜单 {len(cp.get('hot_done',[]))} 页 · 读取失败 {len(cp.get('hot_failed',[]))} 页 · 新入围 {cp['added']} 款"
                    f" · 无货源或无利润 {cp['nosource']} 款 · 详情补查 {cp['size']} 款 · 缺测 {len(cp['failed'])+cp['skipped']} 款")
+        if cp['skipped']: row.error+=f" · 其中 {cp['skipped']} 款超出今日额度"
         if cp['idle']: row.error+=f" · {cp['idle']} 款未通过货源或利润筛选"
         if cp.get('shrunk'): row.error+=' · 商品数比上次少三成以上，数据可能不完整'
     if cp['failed']: row.error+=' · 失败商品今日不再重试'

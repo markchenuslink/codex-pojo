@@ -18,7 +18,7 @@ from fastapi import HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from openpyxl import Workbook, load_workbook
 from openpyxl.drawing.image import Image
-from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from PIL import Image as Photo
 from pydantic import BaseModel, Field
@@ -279,6 +279,7 @@ def build(rows,kind,layout=None):
     else:
         from backend.listing_assets import audit, write_audit
         checks=[]
+        finals=[]
         wb=Workbook()
         qa=wb.active
         qa.title='复核清单'
@@ -301,6 +302,10 @@ def build(rows,kind,layout=None):
                 append(ws,d.get('_review_values') or (custom_values(r,d,layout) if layout else row_values(r,d)))
                 n=ws.max_row
                 headers=layout['headers'] if layout else HEADERS.get(cat,GENERIC)
+                if d.get('_final',{}).get('values'):
+                    from backend.listing_review import copy_key
+                    roles={copy_key(normalize(h)):i+1 for i,h in reversed(list(enumerate(headers))) if h and copy_key(normalize(h))}
+                    finals.append((name,n,{k:roles[k] for k in d['_final']['main'] if k in roles},d['_final']))
                 checks.append((d['sku'],audit(d,headers,[c.value for c in ws[n]])))
                 if not layout and cat==VANITY:
                     ws[f'BC{n}'].number_format='0.00%'
@@ -319,17 +324,29 @@ def build(rows,kind,layout=None):
                            *d.get('_missing',[r.highlights.count(''),r.bullets.count('')]),'Excel 导入' if '_excel' in d else 'GIGA detailInfo + 本地价格' if d.get('productName') else '收藏夹',
                            d['_time'],d['_updated'],json.dumps(d.get('attributes',{}),ensure_ascii=False),
                            '\n'.join(d.get('characteristics') or []), ', '.join(str(k+1) for k in r.overrides)])
-        if any(d.get('_versions') for _,d in rows):
+        if any(d.get('_versions') or d.get('_final',{}).get('values') for _,d in rows):
             from backend.listing_copy_ai import ROLES
             comparison=wb.create_sheet('文案对照')
             append(comparison,['SKU','版本','模型','详情来源','资料时间','规则版本','待核对','上架标题','Highlight 1','Highlight 2','Highlight 3','总卖点',*[f'卖点{i}' for i in range(1,10)]])
             for _,d in rows:
+                if d.get('_final',{}).get('values'):
+                    final=d['_final']
+                    v=final['source'] or {}
+                    append(comparison,[d['sku'],'终稿（与主表一致）',final['base'],v.get('origin'),v.get('time'),v.get('skill'),
+                                       ' / '.join(k+' '+x['message']+('（已放行）' if x['released'] else '') for k,items in final['issues'].items() for x in items),
+                                       *[final['values'].get(k) for k in ROLES+['bullet9']]])
+                    final['row']=comparison.max_row
                 for v in d.get('_versions',[]):
                     append(comparison,[d['sku'],v.get('variant'),v.get('model'),v.get('origin'),v.get('time'),v.get('skill'),
                                        ' / '.join(k+' '+msg for k,msg in v['issues'].items()),
                                        *[v['values'].get(k) for k in ROLES+['bullet9']]])
         summary,links=write_audit(wb,checks,append)
+        edge=Side(style='thin',color='DCE3EC')
+        border=Border(top=edge,bottom=edge,left=edge,right=edge)
         for ws in wb:
+            for cells in ws.iter_rows():
+                for cell in cells:
+                    cell.border=border
             ws.sheet_view.showGridLines=True
             head=layout['header_row'] if layout and ws.title==layout['sheet'] else 1
             ws.freeze_panes=f'B{head+1}'
@@ -355,6 +372,13 @@ def build(rows,kind,layout=None):
             if actual!=[sku for sku,_ in checks] or targets!=expected:
                 output.close()
                 raise HTTPException(422,'素材核验回读失败，请检查 SKU 和链接')
+            from backend.listing_copy_ai import ROLES as copy_roles
+            columns={k:i for i,k in enumerate(copy_roles+['bullet9'],8)}
+            for name,n,roles,final in finals:
+                for k,i in roles.items():
+                    if (saved[name].cell(n,i).value or '')!=(saved['文案对照'].cell(final['row'],columns[k]).value or ''):
+                        output.close()
+                        raise HTTPException(422,'主表与文案对照不一致，请重新导出')
     output.seek(0)
     def stream():
         with output:

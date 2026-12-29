@@ -16,7 +16,7 @@ function group(label:string):Group|''{
 function letter(i:number):string{return (i>=26?letter(Math.floor(i/26)-1):'')+String.fromCharCode(65+i%26)}
 const all=computed(()=>props.headers.map((label,i)=>({label,i,group:group(label)})).filter(c=>c.label.trim()))
 const query=ref(''),columns=ref<number[]>([])
-const versions=ref<Record<Group,number>>({title:2,highlight:2,summary:2,bullet:2})
+const versions=ref<Record<Group,number>>({title:1,highlight:1,summary:1,bullet:1})
 const filtered=computed(()=>all.value.filter(c=>c.label.toLowerCase().includes(query.value.trim().toLowerCase())))
 const inGroup=(key:Group)=>all.value.filter(c=>c.group===key)
 const count=(key:Group)=>inGroup(key).filter(c=>columns.value.includes(c.i)).length
@@ -33,7 +33,7 @@ watch(()=>props.headers,()=>{
  const initial=props.initial
  query.value=''
  columns.value=initial?.columns?.slice()??all.value.map(c=>c.i)
- for(const key of groups)versions.value[key]=initial?.[key]??2
+ for(const key of groups)versions.value[key]=initial?.[key]??1
 },{immediate:true})
 watch([columns,versions],()=>emit('change',{columns:columns.value.slice(),...versions.value}),{immediate:true,deep:true})
 </script>
@@ -47,7 +47,7 @@ watch([columns,versions],()=>emit('change',{columns:columns.value.slice(),...ver
   </div>
   <div class="line">
    <el-button size="small" type="primary" plain @click="fast">快速生成 · 每组 1 版</el-button>
-   <span>保留当前勾选。仅选文案时跳过读图识别，Codex 最多同时处理 2 款。</span>
+   <span>默认 1 版，不合格的文案会自动重写并复核。仅选文案时跳过读图识别。最多同时处理 2 款。</span>
   </div>
   <div class="grid">
    <div v-for="key in groups" :key="key" class="setting">

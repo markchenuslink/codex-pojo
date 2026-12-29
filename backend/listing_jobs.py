@@ -1,19 +1,45 @@
-"""Durable per-draft listing preparation. Only one SKU runs at a time."""
+"""Durable per-draft listing preparation. Two SKUs run at a time, finished steps survive a retry."""
+import hashlib
 import json
 import time
 import re
 import sqlite3
 import threading
+import traceback
 import uuid
 from typing import Literal
 from backend import listing_runtime
 from contextlib import closing
 from fastapi import HTTPException
 from pydantic import BaseModel,Field
-from backend import product_sheets as sheets, listing_copy_ai as ai
+from backend import product_sheets as sheets, listing_copy_ai as ai, listing_rules as rules
 
 lock=threading.Lock()
-worker=None
+WORKERS=2           # Codex and OpenAI run side by side, the local model still answers one request at a time
+workers=[]
+
+
+def join(timeout=None):
+    for thread in list(workers):
+        thread.join(timeout)
+
+
+class Saved(dict):
+    """Finished steps of one draft, keyed by what they were made from."""
+    def __init__(self,data=None,store=None):
+        super().__init__(data or {})
+        self.store=store
+
+    def step(self,name,inputs,work,keep=lambda v:True):
+        key=name+':'+hashlib.sha256(json.dumps(inputs,ensure_ascii=False,sort_keys=True,default=str).encode()).hexdigest()[:20]
+        if key not in self:
+            value=work()
+            if not keep(value):
+                return value
+            self[key]=json.loads(json.dumps(value,ensure_ascii=False))
+            if self.store:
+                self.store(dict(self))
+        return self[key]
 
 
 def connect():
@@ -43,15 +69,15 @@ def read_agent(options):
 
 class Scope(BaseModel):
     columns:list[int]=Field(min_length=1,max_length=1024)
-    title:int=Field(default=2,ge=1,le=5)
-    highlight:int=Field(default=2,ge=1,le=5)
-    summary:int=Field(default=2,ge=1,le=5)
-    bullet:int=Field(default=2,ge=1,le=5)
+    title:int=Field(default=1,ge=1,le=5)
+    highlight:int=Field(default=1,ge=1,le=5)
+    summary:int=Field(default=1,ge=1,le=5)
+    bullet:int=Field(default=1,ge=1,le=5)
 
 
 def version_plan(fields,scope):
     if scope is None:
-        return {key:2 for key in ai.ROLES+['bullet9']}
+        return {key:1 for key in ai.ROLES+['bullet9']}
     selected=set(scope.columns)
     if not selected.issubset({f['i'] for f in fields}):
         raise HTTPException(422,'模板列已变化，请重新选择制作列')
@@ -89,12 +115,14 @@ def extract(report,d,options):
                 and f['source']!='原有人工填写' and not re.search(excluded,f['label'],re.I)
                 and not any(f['label'] in w and ('冲突' in w or '同时出现' in w) for w in report['warnings'])]
     reader=read_agent(options)
-    sources=[('标题',d['_original']),('详情',report['desc'][-3300:]),('卖点',report['chars'][:2200]),
+    small=reader=='local'       # 8K context, the cloud readers take the full text and more columns at once
+    size=16 if small else 60
+    sources=[('标题',d['_original']),('详情',report['desc'][-3300:] if small else report['desc'][:9000]),('卖点',report['chars'][:2200 if small else 6000]),
              ('属性',json.dumps(d.get('attributes') or {},ensure_ascii=False)[:800])]
     sources.extend(('图'+str(x['image']+1),x['text'][:400]) for x in report['lines'][:10])
     updates={}
-    for start in range(0,len(candidates),16):
-        chunk=candidates[start:start+16]
+    for start in range(0,len(candidates),size):
+        chunk=candidates[start:start+size]
         columns={'c'+str(f['i']):f['label'] for f in chunk}
         schema=dict(type='object',properties={k:{'type':'string'} for k in columns},
                     required=list(columns),additionalProperties=False)
@@ -137,9 +165,11 @@ Use one quote per field, no prose or reasoning. Missing facts MUST be empty stri
     return updates
 
 
-def run_item(r,options,load,analyze,ocr,progress):
+def run_item(r,options,load,analyze,ocr,progress,saved=None):
+    saved=Saved() if saved is None else saved
     d,layout=load(r)
     report=analyze(r,d,layout)
+    report['all_fields']=report['fields']
     scope=getattr(r,'scope',None)
     plan=version_plan(report['fields'],scope)
     if scope:
@@ -150,7 +180,7 @@ def run_item(r,options,load,analyze,ocr,progress):
         report['images']=[]
     for start in range(0,len(report['images']),6):
         progress(f"读图 {start+1}/{len(report['images'])}")
-        part=ocr(r,start)
+        part=saved.step('ocr',report['images'][start:start+6],lambda:ocr(r,start),lambda v:v['read']>0)
         report['lines'].extend(part['lines'])
         report['matches'].extend(part['matches'])
         report['read']+=part['read']
@@ -164,7 +194,7 @@ def run_item(r,options,load,analyze,ocr,progress):
         hits=[m for m in report['matches'] if m['label']==f['label'] and not m['value'].startswith('请核对')]
         if hits and len({m['value'] for m in hits})==1:
             changes[f['i']]=(hits[0]['value'],'OCR · 图'+str(hits[0]['image']+1)+'，请核对')
-    if d['_category']==sheets.VANITY:
+    if rules.kind(d)==sheets.VANITY:
         text=report['desc']+' '+report['chars']
         for f in report['fields']:
             if f['source']=='原有人工填写' or f['i'] in r.corrections:
@@ -180,7 +210,12 @@ def run_item(r,options,load,analyze,ocr,progress):
             f['value'],f['source']=changes[f['i']]
     notices=[]
     try:
-        more=extract(report,d,options) if any(not f['role'] for f in report['fields']) else {}
+        more={}
+        if any(not f['role'] for f in report['fields']):
+            found=saved.step('spec',[read_agent(options),options.model,report['desc'],report['chars'],report['lines'],
+                                     [(f['i'],f['label'],f['value'],f['source']) for f in report['fields']]],
+                             lambda:{str(k):list(v) for k,v in extract(report,d,options).items()})
+            more={int(k):tuple(v) for k,v in found.items()}
     except HTTPException as exc:
         if writer!='hybrid':
             raise
@@ -202,34 +237,32 @@ def run_item(r,options,load,analyze,ocr,progress):
         progress(agent+' · 生成文案 '+style)
         option=options.model_copy(update={'variant':style,'previous':versions[-1]['values'] if versions else {}})
         try:
-            version=ai.generate(option,report,d,r.corrections)
+            inputs=[option.model_dump(),report['requested_roles'],report['lines'],r.corrections,detail,ai.product_table_guide(),
+                    [(f['i'],f['value']) for f in report['all_fields'] if not f['role']]]
+            version=saved.step('copy '+style,inputs,lambda:ai.generate(option,report,d,r.corrections),
+                               lambda v:not any('自动复核未完成' in n for n in v.get('notes',[])))
             for previous in versions[:-1]:
                 for k,val in version['values'].items():
                     if val and val.casefold()==previous['values'].get(k,'').casefold():
                         version['issues'][k]='与前版重复'
             versions.append(version)
-        except HTTPException as exc:
-            if writer!='hybrid':
-                raise
+        except HTTPException as exc:      # one failed version never discards the finished ones
             notices.append(agent+' '+style+' 版未生成 · '+str(exc.detail))
     if plan and detail and not versions:
         raise HTTPException(503,'；'.join(notices))
+    # The main table follows one version as a whole. Unresolved items stay visible and are held at export.
+    chosen=min((v for v in versions if set(plan)<=set(v['values'])),key=lambda v:len(v['issues']),default=None)
+    if chosen:
+        for f in report['fields']:
+            k=f['role']
+            if not k or f['source']=='原有人工填写' or f['i'] in r.corrections or k not in chosen['values']:
+                continue
+            issue=chosen['issues'].get(k)
+            changes[f['i']]=(chosen['values'][k],'AI · '+chosen['variant']+' 版 · '+chosen['model']+(' · 待处理：'+issue if issue else ''))
     for v in versions:
-        for k,value in v['values'].items():
-            if re.search(r'\b(?:4|8)(?:[- ]inch|\s*in\.?|")\s+(?:sink |faucet )?(?:holes?|diameter)\b',value,re.I):
-                v['issues'][k]='龙头孔距不能作为直径'
-    for f in report['fields']:
-        k=f['role']
-        if not k or f['source']=='原有人工填写' or f['i'] in r.corrections:
-            continue
-        for v in versions:
-            value=v['values'].get(k,'')
-            if value and len(value)<=f['limit'] and not v['issues'].get(k):
-                changes[f['i']]=(value,'AI · '+v['variant']+' 版 · '+v['model'])
-                break
-    for v in versions:
+        notices.extend(v['variant']+' 版 · '+n for n in v.get('notes',[]))
         if v['issues']:
-            notices.append(f"{v['variant']} 版 {len(v['issues'])} 项待核，未自动采用")
+            notices.append(f"{v['variant']} 版 {len(v['issues'])} 项未通过验收，处理后才能导出")
     return dict(updates=changes,versions=versions,scope=scope.model_dump() if scope else None,notices=notices,lines=report['lines'],matches=report['matches'],read=report['read'])
 
 
@@ -283,6 +316,8 @@ def register(app,Reviewed,load,analyze,ocr):
         db.execute('CREATE TABLE IF NOT EXISTS listing_config(id INTEGER PRIMARY KEY,provider TEXT,model TEXT)')
         db.execute('''CREATE TABLE IF NOT EXISTS listing_jobs(draft TEXT,layout TEXT,body TEXT,options TEXT,
                     status TEXT,step TEXT,result TEXT, PRIMARY KEY(draft,layout))''')
+        if 'saved' not in {r[1] for r in db.execute('PRAGMA table_info(listing_jobs)')}:
+            db.execute('ALTER TABLE listing_jobs ADD COLUMN saved TEXT')
 
         if 'heartbeat' not in {r[1] for r in db.execute('PRAGMA table_info(listing_jobs)')}:
             db.execute('ALTER TABLE listing_jobs ADD COLUMN heartbeat REAL DEFAULT 0')
@@ -309,7 +344,7 @@ def register(app,Reviewed,load,analyze,ocr):
         while True:
             with closing(connect()) as db,db:
                 db.execute('BEGIN IMMEDIATE')
-                item=db.execute("SELECT draft,layout,body,options FROM listing_jobs WHERE status='排队中' ORDER BY rowid LIMIT 1").fetchone()
+                item=db.execute("SELECT draft,layout,body,options,saved FROM listing_jobs WHERE status='排队中' ORDER BY rowid LIMIT 1").fetchone()
                 if not item:
                     return
                 token=uuid.uuid4().hex
@@ -317,7 +352,12 @@ def register(app,Reviewed,load,analyze,ocr):
                 db.execute("UPDATE listing_jobs SET status='处理中',heartbeat=?,run_id=? WHERE draft=? AND layout=?",
                            (time.time(),token,*item[:2]))
             active=" WHERE draft=? AND layout=? AND run_id=? AND status='处理中'"
+            beat=[time.time()]
             def check():
+                if time.time()-beat[0]>30:      # long model calls must not look like a dead worker
+                    beat[0]=time.time()
+                    with closing(connect()) as db,db:
+                        db.execute('UPDATE listing_jobs SET heartbeat=?'+active,(beat[0],*args))
                 with closing(connect()) as db:
                     if not db.execute('SELECT 1 FROM listing_jobs'+active,args).fetchone():
                         raise listing_runtime.Interrupted()
@@ -325,13 +365,18 @@ def register(app,Reviewed,load,analyze,ocr):
                 with closing(connect()) as db,db:
                     if not db.execute('UPDATE listing_jobs SET step=?,heartbeat=?'+active,(detail,time.time(),*args)).rowcount:
                         raise listing_runtime.Interrupted()
+            def keep(data):
+                with closing(connect()) as db,db:
+                    db.execute('UPDATE listing_jobs SET saved=?,heartbeat=?'+active,(json.dumps(data,ensure_ascii=False),time.time(),*args))
             marker=listing_runtime.checkpoint.set(check)
             try:
-                result=run_item(Reviewed.model_validate_json(item[2]),ai.Options.model_validate_json(item[3]),load,analyze,ocr,step)
+                result=run_item(Reviewed.model_validate_json(item[2]),ai.Options.model_validate_json(item[3]),load,analyze,ocr,step,Saved(json.loads(item[4] or '{}'),keep))
                 status,detail,body='完成','；'.join(result.get('notices',[])) or '待审核',json.dumps(result,ensure_ascii=False)
             except listing_runtime.Interrupted:
                 continue
             except Exception as e:
+                if not isinstance(e,HTTPException):
+                    traceback.print_exc()
                 status,detail,body='失败',str(e.detail) if isinstance(e,HTTPException) else '处理异常，请重试',None
             finally:
                 listing_runtime.checkpoint.reset(marker)
@@ -339,14 +384,16 @@ def register(app,Reviewed,load,analyze,ocr):
                 db.execute('UPDATE listing_jobs SET status=?,step=?,result=?,run_id=NULL'+active,(status,detail,body,*args))
 
     def kick():
-        global worker
         with lock:
-            if worker is None or not worker.is_alive():
-                worker=threading.Thread(target=work,daemon=True)
-                worker.start()
+            workers[:]=[t for t in workers if t.is_alive()]
+            with closing(connect()) as db:
+                waiting=db.execute("SELECT count(*) FROM listing_jobs WHERE status='排队中'").fetchone()[0]
+            for _ in range(min(waiting,WORKERS-len(workers))):
+                workers.append(threading.Thread(target=work,daemon=True))
+                workers[-1].start()
 
     @app.post('/api/sheets/review/queue')
-    def queue(rows:list[Reviewed]):
+    def queue(rows:list[Reviewed],redo:bool=False):
         batch=rows
         if not batch or len({r.template_id for r in batch})!=1 or len({load(r)[0]['_category'] for r in batch})!=1:
             raise HTTPException(422,'请按同一类目和模板处理')
@@ -363,7 +410,7 @@ def register(app,Reviewed,load,analyze,ocr):
             for r in batch:
                 cursor=db.execute("""INSERT INTO listing_jobs(draft,layout,body,options,status,step,result) VALUES(?,?,?,?,'排队中','等待生成',NULL)
                     ON CONFLICT(draft,layout) DO UPDATE SET status='排队中',step='等待生成',body=excluded.body,
-                    options=excluded.options WHERE status IN ('失败','已暂停','排队中')""",(r.key,r.template_id,r.model_dump_json(),opts))
+                    options=excluded.options WHERE status IN ('失败','已暂停','排队中') OR (?=1 AND status='完成')""",(r.key,r.template_id,r.model_dump_json(),opts,int(redo)))
                 if cursor.rowcount:
                     submitted.append(r.key)
         if submitted:
