@@ -10,7 +10,8 @@ import threading
 
 from fastapi import HTTPException
 
-_lock=threading.Lock()
+PARALLEL=2
+_slots=threading.BoundedSemaphore(PARALLEL)
 _flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
 
 
@@ -36,7 +37,7 @@ def write(system,prompt,schema):
     env={k:v for k,v in os.environ.items() if k.upper() in (
         'PATH','SYSTEMROOT','WINDIR','TEMP','TMP','HOME','USERPROFILE','APPDATA','LOCALAPPDATA',
         'PROGRAMDATA','PROGRAMFILES','COMSPEC','CODEX_HOME','HTTPS_PROXY','HTTP_PROXY','NO_PROXY')}
-    with _lock,tempfile.TemporaryDirectory(prefix='listing-copy-') as folder:
+    with _slots,tempfile.TemporaryDirectory(prefix='listing-copy-') as folder:
         root=Path(folder)
         (root/'schema.json').write_text(json.dumps(schema),encoding='utf8')
         command=[exe,'exec','--ephemeral','--ignore-user-config','--no-read-memories',

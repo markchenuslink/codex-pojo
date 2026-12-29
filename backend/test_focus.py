@@ -142,12 +142,12 @@ class FocusTest(unittest.TestCase):
             db.commit()
             self.assertEqual(f.detail_log(db,str(date.today()))[1],{'1'})
 
-    def test_focus_queues_all_eligible_items_and_retries_without_daily_cap(self):
+    def test_focus_retries_within_daily_cap(self):
         self.capture(self.product(1),self.product(2))
         f.update('queue')
         cid=self.capture()
         cp=dict(day=str(date.today()),focus=True,failed=[])
-        with self.sessions() as db, patch('backend.pacing.status',return_value={'left':0}), patch(
+        with self.sessions() as db, patch('backend.pacing.status',return_value={'left':2}), patch(
                 'backend.funnel.market_for',return_value=Mock(stock={})), patch.object(
                 c,'read_detail',side_effect=[None,self.product(1),self.product(2)]) as read:
             f.plan_details(db,cp)
@@ -157,6 +157,17 @@ class FocusTest(unittest.TestCase):
             self.assertEqual(read.call_count,3)
             self.assertEqual(cp['failed'],[])
             self.assertEqual(cp['detail_notes'],{'1':'今日已更新','2':'今日已更新'})
+
+    def test_focus_defers_items_over_daily_cap(self):
+        self.capture(self.product(1),self.product(2))
+        f.update('queue')
+        for left,pending in ((1,['1']),(0,[])):
+            cp=dict(day=str(date.today()),focus=True,failed=[])
+            with self.sessions() as db, patch('backend.pacing.status',return_value={'left':left}), patch(
+                    'backend.funnel.market_for',return_value=Mock(stock={})):
+                f.plan_details(db,cp)
+            self.assertEqual((cp['pending'],cp['size'],cp['skipped']),(pending,left,2-left))
+            self.assertEqual(cp['detail_notes']['2'],'超出今日额度，改日优先')
 
     def test_rotation_orders_by_source_then_last_attempt(self):
         today=date.today()

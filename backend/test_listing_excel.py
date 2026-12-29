@@ -12,7 +12,7 @@ from fastapi import FastAPI, UploadFile, HTTPException
 from openpyxl import Workbook
 from sqlalchemy import column
 
-from backend import product_sheets as ps, listing_review, listing_copy_ai as ai
+from backend import product_sheets as ps, listing_review, listing_copy_ai as ai, listing_rules as rules
 from backend.listing_excel import read
 from backend.team import allowed
 
@@ -37,6 +37,7 @@ class ExcelReviewTest(unittest.TestCase):
         wb.save(buf)
         return UploadFile(file=buf)
 
+    @patch.object(ai,'product_table_guide',lambda:'guide')
     def test_review(self):
         f=self.upload(['Item #','产品名','抽屉数量','利润率','Hightlight 1','卖点9','颜色'],
                       [['Ab01','Linen Cabinet',0,'=1+1','Small footprint','An adjustable shelf.','White'],
@@ -72,9 +73,8 @@ class ExcelReviewTest(unittest.TestCase):
             self.assertNotIn('利润率',model.call_args_list[0].args[1])
 
     def test_freestanding_does_not_imply_no_anchoring(self):
-        issues=ai.validate({'bullet9':'Installation: Freestanding design with no wall mounting required'},
-                           110,{'title':'Freestanding cabinet'}, {})
-        self.assertIn('免固定',issues['bullet9'])
+        issues=rules.check({'bullet9':'Installation: Freestanding design with no wall mounting required'},'Cabinet','Freestanding cabinet')
+        self.assertIn('免固定',rules.text_of(issues['bullet9']))
 
     def test_bad_files_and_permissions(self):
         for source in [io.BytesIO(b'abc'),self.upload(['Title'],[['Only']]).file,
@@ -118,7 +118,10 @@ class ExcelReviewTest(unittest.TestCase):
         d['_images']=['https://test.invalid']
         calls=[]
         def writer(system,prompt,schema):
-            calls.append(set(schema['required']))
+            if 'problems' in schema['properties']:
+                return dict(problems=[])
+            if 'Rewrite ONLY' not in system:
+                calls.append(set(schema['required']))
             return {key:{'title':'24 in. Cabinet with Shelves, White','h2':'Adjustable shelves','bullet1':'Storage: Two doors.'}[key] for key in schema['required']}
         with patch.object(ai,'local',side_effect=writer),patch.object(listing_codex,'write',side_effect=writer),patch.object(ai,'product_table_guide',return_value='guide'):
             result=jobs.run_item(r,ai.Options(provider='hybrid'),lambda _: (d,layout),

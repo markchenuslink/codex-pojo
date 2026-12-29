@@ -23,10 +23,10 @@ const remote=computed(()=>[writer.value,...(props.copyOnly?[]:[reader.value])])
    </el-select>
   </label>
   <small>
-   <template v-if="writer==='hybrid'">首版用 Qwen，后续用 Codex。</template>
+   <template v-if="writer==='hybrid'">首版由 Qwen 起稿、Codex 复核改写，其余版本用 Codex。</template>
    <template v-if="remote.includes('codex')||writer==='hybrid'">Codex 使用登录账号额度。</template>
    <template v-if="remote.includes('openai')">OpenAI API 按量计费。</template>
-   <template v-if="remote.every(v=>v==='local')">仅在本机处理。</template>
+   <template v-if="remote.every(v=>v==='local')">仅在本机处理，不做语义复核，事实须人工核对。</template>
    <template v-else>所选云端服务会接收相关商品资料。</template>
   </small>
  </div>
