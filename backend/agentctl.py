@@ -33,6 +33,31 @@ def status():
     for i in v['issues'] or [dict(level='正常',text='没有发现问题',action='')]: print(f"  [{i['level']}] {i['text']}"+(f"　→ {i['action']}" if i['action'] else ''))
 
 
+def library(stage):
+    v = call('GET','/library',params=dict(fresh=True))
+    print('　'.join(f"{s['name']} {s['count']}" for s in v['steps']))
+    print('　'.join(f'{k} {n}' for k,n in v['counts'].items()))
+    for r in [r for r in v['rows'] if not stage or r['stage']==stage][:40]:
+        o = r['offer']
+        print(f"\n[{r['stage']}] {r['platform']} · {r['category']} #{r['id']} {r['title'][:70]}\n   "+
+              (f"货源 {o['sku']}　单件利润 ${o['profit']['profit']}" if o and o['profit'] else (r['why'] or {}).get('text',''))+f"\n   下一步：{r['next']}")
+    if v['gaps']:
+        print('\n平台在卖、云仓缺的规格')
+        for g in v['gaps']: print(f"  {g['category']} · {g['label']}　{g['count']} 款　{g['reviews']} 评")
+
+
+def categories(args):
+    name = args.on or args.off
+    if name:
+        terms = [t.strip() for t in (args.terms or '').split(',') if t.strip()]
+        done = call('PUT','/categories',json=dict(category=name,platforms=['hd','lowes'],enabled=bool(args.on),terms=terms))
+        print(('已开启，搜索词：'+'、'.join(done['terms'])) if args.on else '已停止采集，数据保留')
+        return
+    for r in call('GET','/categories'):
+        on = r['active']['hd'] or r['active']['lowes']
+        print(f"{'●' if on else '○'} {r['category']}　现货 {r['skus']} 款　库存在减少 {r['moving']} 款　货价约 ${r['cost']}　{'、'.join(t['term'] for t in r['terms'])}")
+
+
 def main():
     for stream in (sys.stdout,sys.stderr): stream.reconfigure(encoding='utf8')
     p = argparse.ArgumentParser(description='选品督导命令')
@@ -47,6 +72,12 @@ def main():
     a = sub.add_parser('answer',help='提交判断结果，文件内容为 {"id":..,"answer":{..}}')
     a.add_argument('file')
     sub.add_parser('advice',help='查看投入建议')
+    l = sub.add_parser('library',help='选品库：每款卡在哪一步')
+    l.add_argument('stage',nargs='?',default='',choices=['','待确认','观察中','待核图','已采纳','缺货源','不合适'])
+    c = sub.add_parser('categories',help='类目机会；加 --on 类目 开启，--off 类目 停止')
+    c.add_argument('--on')
+    c.add_argument('--off')
+    c.add_argument('--terms',help='搜索词，用逗号分隔；不填用建议词')
     s = sub.add_parser('sales',help='导入销量 CSV：day,sku,units,revenue,returns')
     s.add_argument('file')
     args = p.parse_args()
@@ -60,6 +91,8 @@ def main():
     elif args.cmd=='advice':
         for x in call('GET','/advice'):
             print(f"[{x['decision']} · {x['status']}] {x['body']['item']['title'][:70]}  ←  {x['sku']}\n   {x['body']['headline']}")
+    elif args.cmd=='library': library(args.stage)
+    elif args.cmd=='categories': categories(args)
     elif args.cmd=='sales':
         with open(args.file,encoding='utf-8-sig',newline='') as f:
             rows = [{k:v for k,v in x.items() if k in ('day','sku','units','revenue','returns') and v not in ('',None)} for x in csv.DictReader(f)]

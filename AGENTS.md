@@ -15,6 +15,8 @@ python -m backend.agentctl status           # 今日计划、额度、问题。�
 python -m backend.agentctl run              # 执行全部步骤
 python -m backend.agentctl run collect      # 只执行一步：sync collect match image rescue advise report
 python -m backend.agentctl advice           # 投入建议
+python -m backend.agentctl library [阶段]    # 选品库：每款卡在哪一步、下一步做什么
+python -m backend.agentctl categories       # 类目机会；--on 类目 开启，--off 类目 停止
 python -m backend.agentctl tasks image      # 取出待判断的任务，自己看图回答：image rescue advise report
 python -m backend.agentctl answer 文件.json  # 提交自己的判断
 python -m backend.agentctl sales 文件.csv    # 导入销量

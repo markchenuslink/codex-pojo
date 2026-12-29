@@ -1,4 +1,5 @@
 """Net profit per order. Every parameter is editable; defaults are estimates until confirmed."""
+import re
 from pydantic import BaseModel, Field
 from backend import agent_store as store
 
@@ -19,10 +20,18 @@ class Costs(BaseModel):
 VANITY = 'Bathroom Vanities'
 
 
+# 未确认前的运费估算，按类目体积粗分。真实费用以「费用参数」里确认的为准。
+FREIGHT = [(20,r'^Accessories|Bathroom Accessories|Rugs|Lighting|Lamps|Sinks|Garden Pots'),(30,r'Fans|Mirror|Christmas|Jacks|Ladders|Outdoor Tables|Tool Boxes|Garden Arch|Garden Carts'),
+           (110,r'Shower Doors|Beds|TV &|Patio Furniture|Outdoor Heating|Trampolines|Dressers|Bathroom Sets'),(180,r'Sheds|Gazebos|Bathtubs|Carports|Saunas|Bedroom Sets|Greenhouses')]
+
+
+def estimate(category): return next((fee for fee,pattern in FREIGHT if re.search(pattern,category)),60)
+
+
 def costs(category):
     saved = store.load('costs',{})
     if category in saved: return Costs(**saved[category])
-    return Costs() if category==VANITY else Costs(freight_tiers=[])
+    return Costs() if category==VANITY else Costs(freight=estimate(category),freight_tiers=[])
 
 
 def save(category,value):
