@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import MacPlan from './MacPlan.vue'
+import MacCollect from './MacCollect.vue'
 import TrialInbox from './TrialInbox.vue'
 import CollectionInstructions from './CollectionInstructions.vue'
 import WatchTrend from './WatchTrend.vue'
@@ -319,6 +320,7 @@ onUnmounted(()=>window.clearInterval(timer))
       </div>
       <MacPlan v-if="hd && !custom && isAdmin"/>
       </div>
+      <MacCollect v-if="hd && !custom && isAdmin"/>
       <CollectionInstructions v-if="can('collect')" :market="hd?'hd':'lowes'" :category="category" :plan="status.plan"/>
     </section>
     <section v-if="collecting" class="box records">

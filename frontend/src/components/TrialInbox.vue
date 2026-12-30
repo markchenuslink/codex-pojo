@@ -30,6 +30,11 @@ const received=computed(()=>batches.value.filter(b=>b.received))
 const latest=computed(()=>received.value[0])
 const partial=computed(()=>received.value.filter(b=>b.ref.startsWith('partial-')))
 const total=(list:Batch[])=>list.reduce((n,b)=>n+b.indexed_count,0)
+function kind(ref:string){
+  if(ref.startsWith('hd-sku-'))return 'SKU 定向'
+  if(ref.startsWith('hd-plugin-'))return '尺寸轮换'
+  return ref.startsWith('partial-')?'中断补传':'试采回传'
+}
 function receipt(b:Batch){
   if(!b.received)return '等待回传'
   if(b.indexed_count!==b.total)return '数量异常 · 请核对'
@@ -38,7 +43,7 @@ function receipt(b:Batch){
 const rows=computed(()=>{
   const list=batches.value.map(b=>{
     const job=runs.value.find(r=>r.ref===b.ref)
-    return {batch:b,time:job?.started||Date.parse(b.collected)/1000||b.received,kind:job?(job.ref.includes('-manual-')?'手动采集':'每日计划'):b.ref.startsWith('partial-')?'中断补传':'试采回传',
+    return {batch:b,time:job?.started||Date.parse(b.collected)/1000||b.received,kind:job?(job.ref.includes('-manual-')?'手动采集':'每日计划'):kind(b.ref),
       count:b.indexed_count,state:receipt(b)}
   })
   return [...list,...runs.value.filter(r=>!list.some(b=>b.batch.ref===r.ref)).map(r=>({
@@ -66,7 +71,7 @@ async function load(batch?:Batch){
     }else{
       const [data,state]=await Promise.all([team('hd-trials'),team('mac-plan')])
       const known=new Set(received.value.map(b=>b.ref))
-      batches.value=data.batches.filter((b:any)=>!b.category||b.category==='bathroom-vanities'||b.category==='Bathroom Vanities')
+      batches.value=data.batches.filter((b:any)=>!b.category||b.ref.startsWith('hd-sku-')||b.category==='bathroom-vanities'||b.category==='Bathroom Vanities')
       runs.value=state.runs
       const added=received.value.filter(b=>!known.has(b.ref))
       if(checked.value && added.length){

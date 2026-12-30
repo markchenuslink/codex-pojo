@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 import requests
+from mac import hd_budget
 from mac.bridge_check import run
 
 
@@ -32,7 +33,19 @@ def deliver(data, post, upload):
         upload(data['ref'],None)
 
 
-def collect(job, api, sleep=time.sleep):
+def queued(job, api, sleep, patience=5400, enough=3):
+    """与插件的 SKU、轮换采集排队：等到没有别的采集、且本小时还有页数再开始。"""
+    deadline=time.monotonic()+patience
+    while True:
+        with hd_budget.turn() as mine:
+            pages=min(MAX_PAGES,hd_budget.left())
+            if mine and pages>=enough:
+                return collect(job,api,sleep,pages,lambda n: hd_budget.record('host',n))
+        if time.monotonic()>=deadline or sleep(15):
+            return '未启动'
+
+
+def collect(job, api, sleep=time.sleep, max_pages=MAX_PAGES, opened=lambda n: None):
     cfg=job['plan']
     status=api('status')
     if status.get('cooldown') or (status.get('daily_new') or {}).get('hold'):
@@ -43,12 +56,17 @@ def collect(job, api, sleep=time.sleep):
     ident=api('jobs',dict(provider='chrome',quantity=cfg['quantity'],max_minutes=cfg['minutes'],
                           daily=False,only_new=cfg['only_new']))['id']
     asked=False
+    counted=0
     while True:
         stop=sleep(15)
         status=api('status')
         row=next((x for x in status['jobs'] if x['id']==ident),None)
         if not row:
             return '失败'
+        attempts=(row.get('quality') or {}).get('attempts',0)
+        if attempts>counted:
+            opened(attempts-counted)
+            counted=attempts
         if stop or status.get('cooldown') or any(t in str(row.get('message')) for t in ('403','429','验证码','访问受限','人机验证')):
             if row['state']=='采集中':
                 try:
@@ -60,7 +78,7 @@ def collect(job, api, sleep=time.sleep):
             except (requests.RequestException,ValueError):
                 partial=None
             return dict(outcome='受限停止',partial=partial) if partial else '受限停止'
-        if not asked and row['state']=='采集中' and (row.get('quality') or {}).get('attempts',0)>=MAX_PAGES:
+        if not asked and row['state']=='采集中' and attempts>=max_pages:
             api(f'jobs/{ident}/pause',{})
             asked=True
         if row['state'] not in ('采集中','暂停中','运行中'):
@@ -96,8 +114,12 @@ def main():
                         return post('mac/beat').get('stop',False)
                     except (OSError,RuntimeError):
                         pass
-                result=collect(job,api,wait)
-            except (requests.RequestException,ValueError,KeyError,TypeError):
+                result=queued(job,api,wait)
+            except (requests.RequestException,ValueError,KeyError,TypeError) as exc:
+                detail = ''
+                if isinstance(exc, requests.HTTPError) and exc.response is not None:
+                    detail = exc.response.text[:240]
+                print(f"HD collect failed ({job['ref']}): {type(exc).__name__} {exc} {detail}", flush=True)
                 result='失败'
             tmp=pending.with_suffix('.tmp')
             tmp.write_text(json.dumps(dict(ref=job['ref'],outcome=result) if isinstance(result,str) else dict(result,ref=job['ref']),ensure_ascii=False),encoding='utf8')
