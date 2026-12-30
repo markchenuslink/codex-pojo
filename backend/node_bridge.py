@@ -57,7 +57,7 @@ def create(state, peer):
 
     from backend import mac_collect, mac_plan
     mac_plan.install_bridge(app,connect)
-    mac_collect.install_bridge(app,connect)
+    mac_collect.install_bridge(app,connect,state)
     hd_trials.install(app,connect,state)
 
     def enabled():

@@ -5,10 +5,14 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing
+from datetime import date, datetime
 from typing import Literal
 
 from fastapi import HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from backend import product_catalog
+from backend.market_scope import DEFAULT
 
 SIZES = (24, 30, 36, 48, 60, 72)
 WAITING = '待领取'
@@ -19,6 +23,31 @@ class Settings(BaseModel):
     sizes: list[Literal[24, 30, 36, 48, 60, 72]] = Field(list(SIZES), min_length=1, max_length=6)
     pages: int = Field(3, ge=1, le=3)      # 每小时轮换页数，Mac 端总额度另有上限
     depth: int = Field(12, ge=1, le=12)    # 每个尺寸最多翻到第几页
+
+
+class Directed(BaseModel):
+    """定时定向采集：指定编号每次都采，其余名额按标准从监测列表或商品库里挑。"""
+    enabled: bool = False
+    at: str = Field('09:00', pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
+    every: Literal[1, 2, 3, 7] = 1                    # 隔几天采一次
+    limit: int = Field(12, ge=1, le=60)
+    source: Literal['watch', 'catalog', 'none'] = 'watch'
+    rating: float = Field(0, ge=0, le=5)
+    reviews: int = Field(0, ge=0, le=1000000)
+    low: float | None = Field(None, ge=0)
+    high: float | None = Field(None, ge=0)
+    widths: list[Literal[24, 30, 36, 48, 60, 72]] = Field([], max_length=6)
+    fixed: list[str] = Field([], max_length=60)
+
+    @model_validator(mode='after')
+    def check(self):
+        if self.low is not None and self.high is not None and self.low > self.high:
+            raise ValueError('最低价不能高于最高价')
+        if any(not re.fullmatch(r'\d{6,12}', p) for p in self.fixed):
+            raise ValueError('指定编号须为 6 到 12 位数字')
+        self.fixed = list(dict.fromkeys(self.fixed))
+        self.widths = sorted(set(self.widths))
+        return self
 
 
 class Skus(BaseModel):
@@ -71,12 +100,84 @@ def setup(connect):
         CREATE TABLE IF NOT EXISTS mac_collect_state(id INTEGER PRIMARY KEY, body TEXT, synced REAL);
         CREATE TABLE IF NOT EXISTS mac_skus(pid TEXT PRIMARY KEY, ticket TEXT, state TEXT, why TEXT,
             actor TEXT, added REAL, updated REAL);
+        CREATE TABLE IF NOT EXISTS mac_directed(id INTEGER PRIMARY KEY, body TEXT, actor TEXT, updated REAL,
+            last_day TEXT DEFAULT '', note TEXT DEFAULT '');
         """)
 
 
 def settings(db):
     row = db.execute('SELECT body FROM mac_collect WHERE id=1').fetchone()
     return Settings.model_validate_json(row[0]) if row else None
+
+
+def directed(db):
+    row = db.execute('SELECT body,last_day,note FROM mac_directed WHERE id=1').fetchone()
+    return (Directed.model_validate_json(row[0]), row[1], row[2]) if row else (Directed(), '', '')
+
+
+def due(cfg, last_day, now):
+    """到点后当天可补采；隔天数按上次执行的日期算。"""
+    return (cfg.enabled and now.strftime('%H:%M') >= cfg.at
+            and (not last_day or (now.date()-date.fromisoformat(last_day)).days >= cfg.every))
+
+
+def choose(root, db, cfg):
+    """返回 (本次要采的编号, 符合标准的总数)。久未定向采集的优先，其次评论多的。"""
+    history = {p: (s, w, u) for p, s, w, u in db.execute('SELECT pid,state,why,updated FROM mac_skus')}
+    pool = []
+    if cfg.source != 'none':
+        members = None
+        if cfg.source == 'watch':
+            members = set()
+            if (root/'data.db').exists():
+                with closing(sqlite3.connect((root/'data.db').as_uri()+'?mode=ro', uri=True)) as main:
+                    if main.execute("SELECT 1 FROM sqlite_master WHERE name='competitor_focus_plans'").fetchone():
+                        row = main.execute('SELECT members FROM competitor_focus_plans WHERE id=1').fetchone()
+                        members = set(json.loads(row[0])) if row else set()
+        latest = {}
+        for record in product_catalog.observations(root, 'hd', DEFAULT):
+            item = product_catalog.product(*record)
+            if item and (members is None or item['pid'] in members) and (
+                    item['pid'] not in latest or latest[item['pid']]['seen'] <= item['seen']):
+                latest[item['pid']] = item
+        # 还没有观测记录的监测商品，只有没设标准时才会入选
+        for pid in members or ():
+            latest.setdefault(pid, dict(pid=pid, title='', price=None, rating=None, reviews=None))
+        rows, _ = product_catalog.narrow([dict(r, brand=r.get('brand'), seen=r.get('seen', 0)) for r in latest.values()],
+                                         True, {'width': {f'{w}″' for w in cfg.widths}} if cfg.widths else {},
+                                         cfg.low, cfg.high, cfg.rating, 'reviews')
+        pool = [r['pid'] for r in rows if (product_catalog.number(r['reviews']) or 0) >= cfg.reviews
+                and re.fullmatch(r'\d{6,12}', r['pid']) and history.get(r['pid'], ('', ''))[1] != '商品不存在'
+                and r['pid'] not in cfg.fixed]
+        pool.sort(key=lambda p: history[p][2] if p in history else 0)
+    every = cfg.fixed+pool
+    return every[:cfg.limit], len(every)
+
+
+def enqueue(db, pids, actor):
+    """已在排队的不重复下单；采过的重新下单。返回新下单数。"""
+    now = time.time()
+    return sum(db.execute("""INSERT INTO mac_skus VALUES(?,?,?,'',?,?,?) ON CONFLICT(pid) DO UPDATE SET
+        ticket=excluded.ticket,state=excluded.state,why='',actor=excluded.actor,added=excluded.added,
+        updated=excluded.updated WHERE mac_skus.state NOT IN ('待领取','待采')""",
+        (pid, uuid.uuid4().hex, WAITING, actor, now, now)).rowcount for pid in pids)
+
+
+def run_due(connect, root, now):
+    """Mac 来同步时顺带检查定时。筛选失败只记说明，下次同步再试，不影响同步本身。"""
+    with closing(connect()) as db, db:
+        cfg, last_day, _ = directed(db)
+        if not due(cfg, last_day, now):
+            return
+        try:
+            pids, total = choose(root, db, cfg)
+        except (sqlite3.Error, ValueError, KeyError, TypeError) as exc:
+            db.execute('UPDATE mac_directed SET note=? WHERE id=1', (f'{now:%m-%d %H:%M} 筛选失败，稍后重试：{type(exc).__name__}',))
+            return
+        # 先占住当天，再下单，两个请求同时到也只执行一次
+        if db.execute('UPDATE mac_directed SET last_day=? WHERE id=1 AND last_day=?', (str(now.date()), last_day)).rowcount:
+            n = enqueue(db, pids, '定时')
+            db.execute('UPDATE mac_directed SET note=? WHERE id=1', (f'{now:%m-%d %H:%M} 定时下单 {n} 个，符合标准 {total} 个',))
 
 
 def install_admin(app, folder, admin):
@@ -92,7 +193,8 @@ def install_admin(app, folder, admin):
             rows = db.execute("""SELECT pid,state,why,actor,added,updated FROM mac_skus
                 ORDER BY state NOT IN ('待领取','待采'),updated DESC,rowid LIMIT 300""").fetchall()
             saved = settings(db)
-            return dict(saved=bool(saved), settings=saved or Settings(), status=json.loads(state[0]) if state else None,
+            cfg, _, note = directed(db)
+            return dict(directed=cfg, directed_note=note, saved=bool(saved), settings=saved or Settings(), status=json.loads(state[0]) if state else None,
                         synced=state[1] if state else None,
                         skus=[dict(zip(('pid','state','why','actor','added','updated'), r)) for r in rows])
 
@@ -112,15 +214,38 @@ def install_admin(app, folder, admin):
             raise HTTPException(400, '无法识别的编号：'+'、'.join(bad[:5]))
         if not 1 <= len(good) <= 200:
             raise HTTPException(400, '每次请提交 1 到 200 个编号')
-        now, added = time.time(), 0
         with closing(connect()) as db, db:
-            for pid in good:
-                # 已在排队的不重复下单；采过的重新下单
-                added += db.execute("""INSERT INTO mac_skus VALUES(?,?,?,'',?,?,?) ON CONFLICT(pid) DO UPDATE SET
-                    ticket=excluded.ticket,state=excluded.state,why='',actor=excluded.actor,added=excluded.added,
-                    updated=excluded.updated WHERE mac_skus.state NOT IN ('待领取','待采')""",
-                    (pid, uuid.uuid4().hex, WAITING, actor, now, now)).rowcount
+            added = enqueue(db, good, actor)
         return dict(added=added, skipped=len(good)-added)
+
+    @app.post('/team/mac-collect/directed')
+    def save_directed(req: Request, data: Directed):
+        actor = admin(req)
+        if data.enabled and data.source == 'none' and not data.fixed:
+            raise HTTPException(400, '只采指定编号时，请先填写编号')
+        with closing(connect()) as db, db:
+            db.execute("""INSERT INTO mac_directed(id,body,actor,updated) VALUES(1,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET body=excluded.body,actor=excluded.actor,updated=excluded.updated""",
+                (data.model_dump_json(), actor, time.time()))
+        return data
+
+    @app.post('/team/mac-collect/preview')
+    def preview(req: Request, data: Directed):
+        admin(req)
+        with closing(connect()) as db:
+            pids, total = choose(folder.parent, db, data)
+        return dict(total=total, count=len(pids))
+
+    @app.post('/team/mac-collect/run')
+    def run_now(req: Request, data: Directed):
+        """按页面上的标准立即下单一次，不改定时。"""
+        actor = admin(req)
+        with closing(connect()) as db, db:
+            pids, _ = choose(folder.parent, db, data)
+            if not pids:
+                raise HTTPException(400, '没有符合标准的商品')
+            added = enqueue(db, pids, actor)
+        return dict(added=added, skipped=len(pids)-added)
 
     @app.post('/team/mac-collect/cancel')
     def cancel(req: Request, data: Cancel):
@@ -131,12 +256,13 @@ def install_admin(app, folder, admin):
         return dict(ok=True)
 
 
-def install_bridge(app, connect):
+def install_bridge(app, connect, folder):
     setup(connect)
 
     @app.post('/v1/mac/sync')
     def sync(data: Sync):
         """Mac 上报 SKU 结果和进度，取回设置与新 SKU。回执丢失时重复下发，由 Mac 按 ticket 去重。"""
+        run_due(connect, folder.parent, datetime.now())
         now = time.time()
         with closing(connect()) as db, db:
             db.execute('BEGIN IMMEDIATE')
