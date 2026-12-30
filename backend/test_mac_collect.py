@@ -1,9 +1,12 @@
+import json
 import socket
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -17,10 +20,13 @@ class MacCollectTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        folder = Path(temp.name)
+        self.root = Path(temp.name)
+        folder = self.root/'.team'
+        folder.mkdir()
+        self.connect = lambda: sqlite3.connect(folder/'bridge.db')
         app = FastAPI()
         mac_collect.install_admin(app, folder, lambda req: 'owner')
-        mac_collect.install_bridge(app, lambda: sqlite3.connect(folder/'bridge.db'))
+        mac_collect.install_bridge(app, self.connect, folder)
         sock = socket.socket()
         sock.bind(('127.0.0.1', 0))
         self.url = f'http://127.0.0.1:{sock.getsockname()[1]}'
@@ -75,6 +81,44 @@ class MacCollectTest(unittest.TestCase):
         self.assertEqual(self.post('/team/mac-collect', json=dict(pages=9)).status_code, 422)
         self.post('/team/mac-collect', json=dict(rotate=False, sizes=[60, 24, 24], pages=2, depth=4)).raise_for_status()
         self.assertEqual(self.sync()['settings'], dict(rotate=False, sizes=[24, 60], pages=2, depth=4))
+
+    def test_directed(self):
+        with closing(sqlite3.connect(self.root/'data.db')) as db, db:
+            db.executescript('''CREATE TABLE competitor_focus_plans(id INTEGER, members TEXT);
+                CREATE TABLE competitor_captures(id INTEGER, created_at TEXT, giga_category TEXT);
+                CREATE TABLE competitor_capture_products(id INTEGER PRIMARY KEY, capture_id INTEGER, data TEXT);
+                INSERT INTO competitor_captures VALUES(1,'2026-12-29T09:00:00','Bathroom Vanities');''')
+            db.execute('INSERT INTO competitor_focus_plans VALUES(1,?)', (json.dumps({'100001': '自动', '100002': '自动', '100009': '手动'}),))
+            for pid, width, price, rating, reviews in (('100001', 24, 300, 4.5, 50), ('100002', 48, 900, 4.8, 10), ('100003', 24, 400, 4.9, 99)):
+                db.execute('INSERT INTO competitor_capture_products(capture_id,data) VALUES(1,?)', (json.dumps(dict(
+                    product_id=pid, title=f'Test {width} in. Single Sink Vanity', price=price, rating=rating, reviews=reviews)),))
+
+        def pick(**kw):
+            with closing(self.connect()) as db:
+                return mac_collect.choose(self.root, db, mac_collect.Directed(**kw))
+        self.assertEqual(pick(), (['100001', '100002', '100009'], 3))        # 没设标准：监测列表全部
+        self.assertEqual(pick(rating=4), (['100001', '100002'], 2))          # 没有评分记录的不算达标
+        self.assertEqual(pick(reviews=20, widths=[24])[0], ['100001'])
+        self.assertEqual(pick(low=500)[0], ['100002'])
+        self.assertEqual(pick(source='catalog', high=500, limit=1), (['100003'], 2))
+        self.assertEqual(pick(source='none', fixed=['200001', '200001']), (['200001'], 1))
+        self.assertEqual(pick(fixed=['100002'], limit=2), (['100002', '100001'], 3))
+        for bad in (dict(low=9, high=1), dict(fixed=['abc']), dict(every=5), dict(enabled=True, source='none')):
+            self.assertIn(self.post('/team/mac-collect/directed', json=bad).status_code, (400, 422))
+
+        plan = dict(enabled=True, at='08:30', every=2, rating=4, limit=1)
+        self.post('/team/mac-collect/directed', json=plan).raise_for_status()
+        self.assertEqual(self.post('/team/mac-collect/preview', json=plan).json(), dict(total=2, count=1))
+        tick = lambda *a: mac_collect.run_due(self.connect, self.root, datetime(2026, 12, *a))
+        tick(29, 8, 29)
+        self.assertEqual(self.state(), {})
+        tick(29, 8, 31)
+        self.assertEqual(self.state(), {'100001': '待领取'})
+        tick(29, 9, 0)
+        tick(30, 9, 0)                                                       # 隔 2 天，第二天不采
+        self.assertEqual(self.state(), {'100001': '待领取'})
+        tick(31, 9, 0)                                                       # 没采过的优先
+        self.assertEqual(self.state(), {'100001': '待领取', '100002': '待领取'})
 
 
 if __name__ == '__main__':
