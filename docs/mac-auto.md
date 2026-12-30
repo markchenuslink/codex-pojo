@@ -20,3 +20,14 @@ Windows 在 Home Depot → 采集任务设置 Mac 计划。Windows 和 Mac 可�
 ```json
 {"schema":"pojo-hd-trial-v1","ref":"mac-hd-20261228-list","node_id":"mac-mini","platform":"hd","category":"bathroom-vanities","mode":"scheduled","records":[{"id":"示例编号","title":"示例标题"}]}
 ```
+
+## SKU 定向与尺寸轮换
+
+Windows 本机采集、Mac 每日计划、Mac 定向与轮换是三项独立设置，都在 Home Depot → 采集任务。Windows 本机采集不受 Mac 设置影响。
+
+- 「SKU 定向与尺寸轮换」卡片可粘贴 HD 商品编号下单，并设置轮换的开关、尺寸、每小时页数（最多 3）和翻页深度（最多 12）。
+- Mac 每 15 分钟 POST /v1/mac/sync 一次，上报 SKU 结果和进度，取回设置与新 SKU。请求体不超过 4 KB，每次最多 20 条结果。回执丢失时会重复下发，Mac 按 ticket 去重。
+- 未保存过轮换设置时 settings 返回 null，Mac 按本机默认运行。待领取的 SKU 可撤回，Mac 领取后不能撤回。
+- Mac 上所有 HD 采集共用 mac/hd_budget.py 的锁和页数账，合计每小时最多打开 6 页。顺序为先 SKU，后轮换；每日计划等到空闲且至少剩 3 页时开始，等满 90 分钟回报「未启动」。
+- 结果走 /v1/hd-trials，批次以 hd-sku- 或 hd-plugin- 开头，状态为 pending_review。
+- 出现人机验证时 Mac 停止并在卡片上提示，须在 Mac 上人工处理后解除，网页不提供解除入口。

@@ -55,8 +55,9 @@ def create(state, peer):
             receipt TEXT, done REAL, sample TEXT)''')
         db.execute('INSERT OR IGNORE INTO bridge(id,expires) VALUES(1,?)',(time.time()+86400,))
 
-    from backend import mac_plan
+    from backend import mac_collect, mac_plan
     mac_plan.install_bridge(app,connect)
+    mac_collect.install_bridge(app,connect)
     hd_trials.install(app,connect,state)
 
     def enabled():

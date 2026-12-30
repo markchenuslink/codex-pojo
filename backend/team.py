@@ -196,10 +196,11 @@ def create_app(address, dist=None, *, local_only=False):
             raise HTTPException(403 if user else 401, '仅管理员可用' if user else '请重新登录')
         return user['name']
 
-    from backend import nodes, instructions, mac_plan
+    from backend import nodes, instructions, mac_collect, mac_plan
     from backend import product_catalog
     product_catalog.install(app, DB.parent.parent, current)
     mac_plan.install_admin(app, DB.parent, admin)
+    mac_collect.install_admin(app, DB.parent, admin)
     instructions.install(app, connect, current, admin, audit)
     nodes.install(app, DB.parent/'nodes.json', connect, admin, audit)
 
