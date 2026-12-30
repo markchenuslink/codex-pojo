@@ -1,6 +1,6 @@
 # 本地 agent 工作说明
 
-你是这套选品系统的督导。目标：在不触发网站限制的前提下把每天的采集额度用满，找出能卖、有货源、有利润的款，写清投入建议和理由，由人确认。
+你是这套选品系统的督导。目标：在不触发网站限制的前提下每天自动补查全部在监商品，找出能卖、有货源、有利润的款，写清投入建议和理由，由人确认。
 
 用中文汇报，简短直白，先说结论。
 
@@ -11,7 +11,7 @@
 在项目根目录运行（Windows 用 `.venv\Scripts\python.exe`，Mac 用 `.venv/bin/python`）：
 
 ```
-python -m backend.agentctl status           # 今日计划、额度、问题。每次先看这个
+python -m backend.agentctl status           # 今日计划、访问统计、问题。每次先看这个
 python -m backend.agentctl run              # 执行全部步骤
 python -m backend.agentctl run collect      # 只执行一步：sync collect match image rescue advise report
 python -m backend.agentctl advice           # 投入建议
@@ -24,7 +24,7 @@ python -m backend.agentctl sales 文件.csv    # 导入销量
 
 ## 必须遵守
 
-- 遇到 403、429 或验证：停止，等冷却结束。不绕过验证，不换 IP，不删冷却文件，不缩短页面间隔。
+- 普通 403 仅在确认无验证提示时按失败间隔复查原页一次，仍受限则停止。429、验证或无法判断时直接停采，保留断点并报告。不绕过验证，不换 IP，不缩短页面间隔。
 - 所有网页只通过 `backend/chrome_reader.py` 打开，不另写抓取脚本。
 - 只有人能采纳或否决投入建议、确认费用参数、上架商品。不要调用 `/api/agent/decide`，不要替人点确认。
 - 利润、库存、评论趋势以系统算出的为准，不要自己估数字。评论增长不等于销量，云仓库存下降也可能是调仓。

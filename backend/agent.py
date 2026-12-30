@@ -143,11 +143,11 @@ def inspect(source):
                                                        platform=source.platform,category=source.category))
     unread = sum(1 for r in ready if not (r['samples'] and r['samples'][0]['day']==today))
     if items and unread: issue('提醒',f'今日还有 {unread} 款有货源的商品没有采到（已采 {measured}/{len(items)}）','collect')
-    if info['idle']: issue('提醒',f"{info['idle']} 款没有可用货源或算下来不赚钱，已停止占用采集额度",'review')
+    if info['idle']: issue('提醒',f"{info['idle']} 款没有可用货源或算下来不赚钱，已降低监测优先级",'review')
     if not source.market.stock: issue('严重','云仓没有同步到这个类目的库存，无法匹配货源','sync')
     if not info['costs_confirmed']: issue('提醒','运费、扣点和退货比例仍是默认估算，确认前不会给出“投入”结论','costs')
     if job:
-        if '访问受限' in (job['message'] or ''): issue('严重','上次采集因网站访问受限停止，冷却后再继续','wait')
+        if '访问受限' in (job['message'] or ''): issue('严重','上次采集因网站访问受限停止，请检查访问权限','wait')
         elif job['quantity'] and job['count']<job['quantity']*.5 and job['state'] not in ('采集中','暂停中'):
             issue('提醒',f"列表只采到 {job['count']}/{job['quantity']} 件，可按品牌、价格段添加拆分入口",'split')
         q = job['quality'] or {}
@@ -258,15 +258,21 @@ def collect_site(platform,found,notes):
                 before = pacing.status(platform)['used']
                 call('POST',platform,'/watch/run',source.category)
                 message = wait_idle(platform,source.category)
+                if re.search(r'403|429|访问受限|需要验证',message or ''):
+                    notes.append(f'{label} 未完成：{message}')
+                    return
                 used = pacing.status(platform)['used']-before
-                if used<=0 or not pacing.status(platform)['left']: break
-            notes.append(f'{label} {message}')
+                if used<=0 or '缺测 0' in message: break
+            if re.search(r'不完整|连接失败|中断|等待超时|读取失败|已暂停|缺测 [1-9]',message or ''):
+                notes.append(f'{label} 未完成：{message}')
+            else:
+                notes.append(f'{label} {message}')
         except (requests.RequestException,ValueError) as exc:
             text = '服务未启动' if isinstance(exc,requests.RequestException) else str(exc)
             notes.append(f'{label} 未完成：{text}')
 
 
-def wait_idle(platform,category,limit=5*3600):
+def wait_idle(platform,category,limit=24*3600):
     start = time.monotonic()
     while time.monotonic()-start<limit and not stopping.is_set():
         state = call('GET',platform,'/status',category)['watch']

@@ -22,7 +22,6 @@ const groups:{title:string,fields:Field[]}[]=[
   {title:'定品与补查',fields:[
     {key:'decide_days',label:'定品观察天数',min:7,max:30,integer:true},
     {key:'min_stock',label:'云仓库存 ≥',max:100000,integer:true},
-    {key:'detail_limit',label:'每天补查详情 ≤',max:200,integer:true},
   ]},
   {title:'新品入围',fields:[
     {key:'new_reviews',label:'新品最少评论',min:1,max:1000,integer:true},
@@ -62,7 +61,7 @@ function setTime(index:number,value:string){
         </section>
       </div>
       <details><summary>查看采集规则与受限处理</summary>
-      <small>{{hot?'每天读热门榜（'+(hd?'4 星以上':'第三方卖家')+'，全部及 24/30/36 英寸），自动加入评分和评论达标的非自有品牌款，同款只留一个。近期新出现、评论在增长的商品走新品通道。':'每天读一次详情。'}}评分只作门槛，不要求上涨，但不能下跌。详情额度从每天 40 页开始，跑满且没有受限就逐日增加，受限则减半。{{hd && hot?'超出额度的商品改日优先。缺少数据时重试一次，仍失败则跳过该商品。':''}}遇到 403、429 或验证时，系统暂停访问该站点。</small></details>
+      <small>{{hot?'每天读热门榜（'+(hd?'4 星以上':'第三方卖家')+'，全部及 24/30/36 英寸），自动加入评分和评论达标的非自有品牌款，同款只留一个。近期新出现、评论在增长的商品走新品通道。':'每天读一次详情。'}}评分只作门槛，不要求上涨，但不能下跌。每天自动补查全部缺测商品，优先检查有货源和利润的商品。遇到 403、429 或验证时，系统暂停访问该站点。</small></details>
     </div>
   </div>
 </template>

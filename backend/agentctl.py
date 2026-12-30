@@ -28,7 +28,7 @@ def status():
     print('\n类目')
     for s in v['sources']:
         print(f"  {s['platform']} · {s['category']}　已采 {s['listings']}　监测 {s['members']}　今日有效 {s['measured']}　有货源 {s['workable']}　选品库 {s['picks']}")
-    print('\n详情额度　'+'　'.join(f"{k} {b['used']}/{b['quota']}" for k,b in v['budget'].items()))
+    print('\n今日详情访问　'+'　'.join(f"{k} {b['used']} 页" for k,b in v['budget'].items()))
     print('\n问题')
     for i in v['issues'] or [dict(level='正常',text='没有发现问题',action='')]: print(f"  [{i['level']}] {i['text']}"+(f"　→ {i['action']}" if i['action'] else ''))
 

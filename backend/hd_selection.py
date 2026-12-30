@@ -91,6 +91,16 @@ def active_focus(db):
     return next((r for r in jobs(db) if r.status in ('运行中','暂停中') and json.loads(r.checkpoint or '{}').get('focus')),None)
 
 
+def watch_message(db,plan,running):
+    message=running.error if running else plan.message
+    created=re.fullmatch(r'已创建重点任务 #(\d+)',message or '')
+    if not running and not plan.queued and created:
+        finished=db.get(c.Capture,int(created[1]))
+        if finished:
+            message=f'#{finished.id} {finished.status} · {finished.error or ""}'
+    return message
+
+
 @router.get('/status')
 def status():
     with c.SessionLocal() as db:
@@ -111,7 +121,7 @@ def status():
         result=dict(hd_provider="chrome",cooldown=cooling('hd'),collection_limits=True,daily_new=daily_status,count=len(ids),today=len(today),jobs=rows[:50],plan=schedule.model_dump(),
                     watching=list(set(json.loads(plan.members))|set(db.scalars(select(Pick.pid)))),bookmarks=len(json.loads(cfg.favorites)),
                     picks=len(set(db.scalars(select(Pick.sku)))),
-                    watch=dict(running=bool(running),queued=plan.queued,message=running.error if running else plan.message))
+                    watch=dict(running=bool(running),queued=plan.queued,message=watch_message(db,plan,running)))
         db.commit()
         return result
 
@@ -199,7 +209,7 @@ def report(db,market=False,admit=False):
     running=active_focus(db)
     return dict(items=rows,peer_metrics=True,rules=rule.model_dump(),stock=len(stock),
                 library=[dict(sku=k,product=stock.get(k),references=v) for k,v in groups.items()],
-                running=bool(running),queued=plan.queued,message=running.error if running else plan.message)
+                running=bool(running),queued=plan.queued,message=watch_message(db,plan,running))
 
 
 @router.get('/watch')

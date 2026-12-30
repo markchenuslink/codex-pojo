@@ -22,15 +22,15 @@ class RetryTest(unittest.TestCase):
         return cr.request('hd',self.url)
 
     def test_recovers(self):
-        for first in [dict(blocked=True,error='HTTP 403',challenge=False),
-                      dict(error='列表加载不完整，保留断点')]:
-            self.assertEqual(self.read(first,dict(result={'items':[1]})),{'items':[1]})
+        self.assertEqual(self.read(dict(blocked=True,error='HTTP 403',challenge=False),dict(result={'items':[1]})),{'items':[1]})
+        first=dict(error='列表加载不完整，保留断点')
+        self.assertEqual(self.read(first,dict(result={'items':[1]})),{'items':[1]})
         self.assertEqual(self.pace.call_count,4)
         self.block.assert_not_called()
 
     def test_stop(self):
         denied=dict(blocked=True,error='HTTP 403',challenge=False)
-        with self.assertRaisesRegex(cr.AccessBlocked,'重载后仍返回 HTTP 403'):
+        with self.assertRaisesRegex(cr.AccessBlocked,'HTTP 403'):
             self.read(denied,denied)
         self.assertEqual(self.bridge.call_count,2)
         self.block.assert_not_called()

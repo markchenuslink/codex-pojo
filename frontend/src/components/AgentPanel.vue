@@ -184,7 +184,7 @@ onUnmounted(()=>{version++;window.clearInterval(timer)})
           <el-table-column type="expand"><template #default="{row}"><div class="detail"><p v-if="row.job">最近列表采集：{{row.job.state}}，{{row.job.count}} / {{row.job.quantity}} 件。{{row.job.message}}</p><p v-if="row.message">监测：{{row.message}}</p>
             <template v-if="row.drop.length"><b>观察满期但增长太慢，建议在重点监测中移出</b><p v-for="x in row.drop" :key="x.id">#{{x.id}} {{x.title}}：{{x.reason}}</p></template></div></template></el-table-column>
         </el-table>
-        <p>详情额度　<template v-for="(b,k) in view.budget" :key="k">{{names[k]}} 今日 {{b.used}} / {{b.quota}} 页{{b.blocked?'，今天受限 '+b.blocked+' 次':''}}　　</template>跑满且没有受限，第二天加 20 页；受限则减半。</p>
+        <p>详情访问　<template v-for="(b,k) in view.budget" :key="k">{{names[k]}} 今日 {{b.used}} 页{{b.blocked?'，今天受限 '+b.blocked+' 次':''}}　　</template>每日不限页数，遇到访问限制暂停。</p>
         <h3>执行记录</h3>
         <el-table :data="view.runs" max-height="300" empty-text="还没有执行记录"><el-table-column label="时间" width="165"><template #default="{row}">{{row.at.replace('T',' ')}}</template></el-table-column><el-table-column prop="kind" label="步骤" width="165"/><el-table-column prop="state" label="状态" width="95"/><el-table-column prop="message" label="结果"/></el-table>
       </template>

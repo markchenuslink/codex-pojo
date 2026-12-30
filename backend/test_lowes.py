@@ -276,5 +276,5 @@ class LowesTest(unittest.TestCase):
 
     def test_old_rules_are_upgraded_once(self):
         old=l.watch.Rules.model_validate_json('{"gain":0.1,"max_similar":3,"detail_limit":6,"rating":4.0}')
-        self.assertEqual((old.max_similar,old.detail_limit,old.rating),(10,200,4.2))
+        self.assertEqual((old.max_similar,old.rating),(10,4.2))
         self.assertEqual(l.watch.Rules.model_validate_json(l.watch.Rules(max_similar=3).model_dump_json()).max_similar,3)

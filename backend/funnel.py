@@ -50,17 +50,19 @@ def note(platform,category,pid,text):
         db.execute('UPDATE leads SET note=? WHERE platform=? AND category=? AND pid=?',(text[:300],platform,category,pid))
 
 
-def schedule(rows,today,limit):
+def schedule(rows,today,limit=None):
     """Pick today's detail pages. rows: id, manual, state, days (set of dates).
 
     A verdict needs 5 valid days in 7, so products already on track come first and products
-    that can afford to skip today come last. Unworkable products are not read at all.
+    that can afford to skip today come last. Uncapped monitoring also covers lower-priority members.
     """
     active = [r for r in rows if r['manual'] or r['state'] is None or r['state'] in READY]
     recent = {today-timedelta(days=i) for i in range(1,7)}
     def key(r):
         seen = len(r['days']&recent)
         return (seen>=5,not r['manual'],r['state']=='待核图',-seen,min((today-d).days for d in r['days']) if r['days'] else 0,r['id'])
+    if limit is None:
+        return [r['id'] for r in sorted(rows,key=lambda r:(not r['manual'] and r['state'] not in (*READY,None),*key(r)))],0,0
     ranked = sorted(active,key=key)
     return [r['id'] for r in ranked[:limit]],max(0,len(ranked)-limit),len(rows)-len(active)
 

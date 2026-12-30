@@ -19,6 +19,7 @@ from backend.chrome_reader import cooling
 CATEGORY = 'Bathroom Vanities'
 SOURCE = '重点监测详情'
 HOT = '热款榜单'
+SUPPLEMENT = '名单补测'
 # 官网 "4 & Up"（bwo5o）筛选；bwo5q 是仅 5 星，会漏掉评论多的热款，再按宽度切分；每页一次更新 24 款，避免逐个打开详情。
 _RATED = c.HOME + 'b/Bath-Bathroom-Vanities/Highly-Rated/'
 HOT_PAGES = {
@@ -43,7 +44,6 @@ class Rules(BaseModel):
     band: int = Field(25, ge=5, le=100)
     similarity: int = Field(65, ge=20, le=100)
     min_peers: int = Field(12, ge=3, le=500)
-    detail_limit: int = Field(200, ge=0, le=200)
     enabled: bool = False
     at: str = Field('09:00', pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
 
@@ -115,7 +115,7 @@ def catalog(db):
         if not link_ok(item): continue
         if pid not in latest or item['captured_at'] >= latest[pid]['captured_at']:
             latest[pid] = item
-        if item['source'] in (SOURCE,HOT) and valid(item):
+        if item['source'] in (SOURCE,HOT,SUPPLEMENT) and valid(item):
             old = history[pid].get(stamp.date())
             if not old or old['captured_at'] < item['captured_at']:
                 history[pid][stamp.date()] = item
@@ -269,8 +269,37 @@ def last_hot_count(db,today):
     """Products on the most recent earlier day that read every page."""
     for raw in db.scalars(select(c.Capture.checkpoint).where(c.Capture.checkpoint.contains('hot_done')).order_by(c.Capture.id.desc())):
         cp = json.loads(raw)
-        if cp.get('day','')<today and len(cp['hot_done'])==len(HOT_PAGES): return cp.get('count',0)
+        if cp.get('day','')<today and set(HOT_PAGES).issubset(x['url'] for x in cp['hot_done']): return cp.get('count',0)
     return 0
+
+
+def historical_pages(db, missing, seen=()):
+    """Use only IDs from the latest observation per listing, never historical prices."""
+    remaining=set(missing)
+    visited={c.listing_key(u) for u in seen}
+    candidates={}
+    pages=c.CapturePage
+    for url,raw in db.execute(select(pages.url,pages.product_ids).where(
+            (pages.url.startswith('https://www.homedepot.com/b/Bath-Bathroom-Vanities') |
+             pages.url.startswith('https://www.homedepot.com/s/bathroom%20vanities',autoescape=True)),
+            pages.branch!='focus').order_by(pages.id.desc())):
+        key=c.listing_key(url)
+        if key in visited: continue
+        visited.add(key)
+        hits=remaining.intersection(map(str,json.loads(raw or '[]')))
+        if len(hits)>=2: candidates[url]=hits
+    selected={}
+    while candidates:
+        url=max(candidates,key=lambda u:len(candidates[u]&remaining))
+        hits=candidates.pop(url)&remaining
+        if len(hits)<2: break
+        selected[url]=sorted(hits)
+        remaining-=hits
+    return selected
+
+
+def checkpoint_note(cp):
+    return f" · 最后入库商品 {cp['last_item']}" if cp.get('last_item') else ' · 本任务尚无入库商品'
 
 
 def collect_hot(db,row,cp,items,store,session,tab):
@@ -283,6 +312,11 @@ def collect_hot(db,row,cp,items,store,session,tab):
             db.commit()
             return False
         url = cp['hot'][0]
+        targets=cp.get('historical_targets',{}).get(url)
+        if targets and sum(not valid(items.get(pid,{})) or not items[pid].get('rating')
+                           for pid in targets)<2:
+            cp['hot'].pop(0)
+            continue
         try:
             result = c.read_listing(store,session,tab,url) or {}
             bounds,records = result.get('range'),result.get('items') or []
@@ -290,18 +324,28 @@ def collect_hot(db,row,cp,items,store,session,tab):
         except (ValueError,TimeoutError) as exc:
             if c.access_blocked(str(exc)) or '访问受限' in str(exc):
                 row.status='已暂停'
-                row.error='热款榜单 · 访问受限，已停止，不自动重试 · '+str(exc)[:240]
+                row.error='热款榜单 · 访问受限，已停止，不自动重试 · '+str(exc)[:240]+checkpoint_note(cp)
                 db.commit()
                 return False
             cp.setdefault('hot_failed',[]).append(dict(url=url,reason=str(exc)[:160]))
         else:
             now = datetime.now(timezone.utc).isoformat()
+            supplement=url in cp.get('supplement_urls',[])
+            if supplement:
+                pending=set(cp['pending'])
+                records=[x for x in records if str(x['product_id']) in pending and valid(x)
+                         and link_ok(x) and x['rating']>0 and
+                         not (valid(items.get(str(x['product_id']),{})) and
+                              items[str(x['product_id'])].get('rating'))]
             for item in records:
-                item.update(captured_at=now,source_category=HOT)
+                item.update(captured_at=now,source_category=SUPPLEMENT if supplement else HOT)
                 old = items.get(str(item['product_id']))
-                if old: item['position'] = min(old['position'],item['position'])
+                if old:
+                    if valid(old) and not valid(item): continue
+                    item['position'] = min(old['position'],item['position'])
                 items[str(item['product_id'])] = item
             c.save_page(db,row.id,'hot',url,*bounds,records)
+            if records: cp['last_item']=str(records[-1]['product_id'])
             cp.setdefault('hot_done',[]).append(dict(url=url,total=bounds[2],count=len(records)))
         cp['hot'].pop(0)
         row.data = json.dumps(list(items.values()),ensure_ascii=False)
@@ -359,9 +403,9 @@ def rotate_details(entries,last):
 
 
 def plan_details(db,cp):
-    """Queue today's detail pages by priority, within the site's adaptive allowance."""
+    """Queue today's detail pages by priority, without a daily cap."""
     from backend.hd_selection import product, rules as stored
-    from backend import funnel, pacing
+    from backend import funnel
     plan = get_plan(db)
     rules = stored(plan)
     members = json.loads(plan.members)
@@ -384,17 +428,10 @@ def plan_details(db,cp):
             state = result['state']
             funnel.remember('hd',CATEGORY,pool[pid],result)
         entries.append(dict(id=pid,manual=members[pid]=='手动',state=state,days=set(days)))
-    active = [e for e in entries if e['manual'] or e['state'] is None or e['state'] in funnel.READY]
-    ranked = [e['id'] for e in rotate_details(active,last)]
-    left = pacing.status('hd',rules.detail_limit)['left']
-    ids,over = ranked[:left],ranked[left:]
-    idle = len(entries)-len(active)
-    notes = {e['id']:e['state']+'，跳过补查' for e in entries
-             if not e['manual'] and e['state'] is not None and e['state'] not in funnel.READY}
-    notes.update(dict.fromkeys(ids,'等待补查'))
-    notes.update(dict.fromkeys(over,'超出今日额度，改日优先'))
+    ids = [e['id'] for e in rotate_details(entries,last)]
+    notes = dict.fromkeys(ids,'等待补查')
     cp.update(detail_notes=notes)
-    cp.update(pending=ids,size=len(ids),skipped=len(over),idle=idle,measured=measured,
+    cp.update(pending=ids,size=len(ids),skipped=0,idle=0,measured=measured,
               missing=[p for p in members if p not in pool])
 
 
@@ -470,13 +507,31 @@ def tick():
             ids = [pid for pid in json.loads(plan.members) if pid in latest and
                    not history.get(pid,{}).get(now.date(),{}).get('rating')]
             hot = hot_todo(db,today)
+            extra=[]
+            targets={}
+            from backend.chrome_reader import ziniao_monitor
+            if ziniao_monitor() and ids:
+                from backend import monitor_coverage as coverage
+                routes={int(label.split()[0]):url for url,label in c.REVIEW_ROUTES.items()
+                        if label.endswith(' 英寸') and label.split()[0].isdigit()}
+                seen=set()
+                read=set()
+                for raw in db.scalars(select(c.Capture.checkpoint).where(c.Capture.checkpoint.contains('hot_done'))):
+                    prev=json.loads(raw)
+                    if prev.get('day')==today:
+                        read.update(x['url'] for x in prev['hot_done'])
+                        seen.update(x['url'] for x in prev['hot_done'] if x['url'] in routes.values())
+                extra=coverage.by_width((latest[pid].get('title') for pid in ids),routes,
+                                       coverage.PAGE_LIMIT-len(seen),seen)
+                targets=historical_pages(db,ids,read.union(hot,extra))
+                extra=list(targets)+extra
             plan.queued = False
             plan.last_day = today
             if not ids and not hot:
                 plan.message=f'今日已全部采齐 · {len(json.loads(plan.members))} 款'
                 db.commit()
                 return
-            cp = dict(provider='chrome',category='bathroom-vanities',focus=True,hot=hot,plan_pending=True,day=today,pending=ids,url=c.HOME,failed=[],size=len(ids))
+            cp = dict(provider='chrome',category='bathroom-vanities',focus=True,hot=hot+extra,supplement_urls=extra,historical_targets=targets,plan_pending=True,day=today,pending=ids,url=c.HOME,failed=[],size=len(ids))
             row = c.Capture(store_id='27090304716803',session_id='',target_id='',giga_category=CATEGORY,
                             checkpoint=json.dumps(cp),created_at=datetime.now(timezone.utc).isoformat(),
                             status='运行中',url=c.HOME,error='重点监测 · 正在启动')
@@ -500,6 +555,11 @@ def focus_detail(db,row,cp,store,session,tab,item):
             detail=c.read_detail(store,session,tab,item)
             if detail and valid(detail) and detail['rating']>0:
                 return detail
+            # Ziniao already polls the same document before returning an incomplete result.
+            from backend.chrome_reader import ZiniaoReader
+            if isinstance(tab,ZiniaoReader):
+                notes[pid]='原页补读后数据仍不完整，未重复打开'
+                return None
             reason='详情缺少有效价格、评分或评论'
             if detail:
                 checks = [('价格',lambda v:v>0),('评分',lambda v:0<v<=5),
@@ -512,7 +572,7 @@ def focus_detail(db,row,cp,store,session,tab,item):
                 notes[pid]='站点受限，已暂停'
                 row.checkpoint=json.dumps(cp)
                 row.status='已暂停'
-                row.error='重点监测 · 访问受限，已保留断点 · '+str(exc)[:240]
+                row.error='重点监测 · 访问受限，已保留断点 · '+str(exc)[:240]+checkpoint_note(cp)
                 db.commit()
                 return None
             if not (isinstance(exc,(TimeoutError,c.subprocess.TimeoutExpired)) or
@@ -541,13 +601,25 @@ def focus_detail(db,row,cp,store,session,tab,item):
 
 
 def collect(db,row,cp,items,store,session,tab):
+    from backend.chrome_reader import ziniao_monitor, ZiniaoReader
+    if isinstance(tab,c.ChromeReader) and ziniao_monitor():
+        cp['monitor_browser']='ziniao'
+        row.checkpoint=json.dumps(cp)
+        row.error='重点监测 · 紫鸟店铺连接中'
+        db.commit()
+        with ZiniaoReader('hd') as reader:
+            return collect_batch(db,row,cp,items,store,session,reader)
+    return collect_batch(db,row,cp,items,store,session,tab)
+
+
+def collect_batch(db,row,cp,items,store,session,tab):
     if cp.get('plan_pending'):
         if not collect_hot(db,row,cp,items,store,session,tab): return
         admit_hot(db,cp,items)
         cp['plan_pending'] = False
         row.checkpoint = json.dumps(cp)
         db.commit()
-    if isinstance(tab, c.ChromeReader):
+    if isinstance(tab, c.ChromeReader) and not getattr(tab,"listing_transport",None):
         from backend.chrome_reader import HeadlessFocusReader
         with HeadlessFocusReader() as reader:
             return collect_details(db,row,cp,items,store,session,reader)
@@ -575,6 +647,7 @@ def collect_details(db,row,cp,items,store,session,tab):
                 detail['source_category']=SOURCE
                 items[pid]=detail
                 c.save_page(db,row.id,'focus',detail['url'],1,1,1,[detail])
+                cp['last_item']=pid
             else:
                 cp['failed'].append(pid)
                 if pid not in latest: notes[pid]='缺少有效商品链接'
@@ -589,7 +662,7 @@ def collect_details(db,row,cp,items,store,session,tab):
     if 'added' in cp:
         row.error=(f"热款榜单 {len(cp.get('hot_done',[]))} 页 · 读取失败 {len(cp.get('hot_failed',[]))} 页 · 新入围 {cp['added']} 款"
                    f" · 无货源或无利润 {cp['nosource']} 款 · 详情补查 {cp['size']} 款 · 缺测 {len(cp['failed'])+cp['skipped']} 款")
-        if cp['skipped']: row.error+=f" · 其中 {cp['skipped']} 款超出今日额度"
+        if cp['skipped']: row.error+=f" · 其中 {cp['skipped']} 款未完成补查"
         if cp['idle']: row.error+=f" · {cp['idle']} 款未通过货源或利润筛选"
         if cp.get('shrunk'): row.error+=' · 商品数比上次少三成以上，数据可能不完整'
     if cp['failed']: row.error+=' · 失败商品今日不再重试'

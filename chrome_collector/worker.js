@@ -32,22 +32,22 @@ async function collect(job){
     let last={}
     while(Date.now()-start<75000){
       await wait(1500)
-      if(denied){
-        const code=denied
-        if(code!==403 || job.kind!=='hd')return {blocked:true,error:'HTTP '+code}
-        const tab=await chrome.tabs.get(active)
-        if(tab.status==='loading')continue
+      if(denied===403){
+        const current=await chrome.tabs.get(active)
+        if(current.status==='loading')continue
         let challenge=true
-        try{
+        try {
           const [frame]=await chrome.scripting.executeScript({target:{tabId:active},func:()=>{
-            const text=document.title+' '+(document.body?.innerText||'').slice(0,2000)
-            return /captcha|verify|verification|challenge|press (and|&) hold|are you human|robot|验证/i.test(text) ||
-              !!document.querySelector('iframe[src*="captcha"],[class*="captcha"],[id*="challenge"]')
+            const text=document.title+' '+(document.body?.innerText||'')
+            return !text.trim() || /captcha|verify|verification|challenge|press (and|&) hold|are you human|robot|access denied|blocked|验证/i.test(text) ||
+              !!document.querySelector('iframe, [class*="captcha"], [id*="challenge"]')
           }})
           challenge=frame?.result!==false
         }catch{}
         return {blocked:true,error:'HTTP 403',challenge}
       }
+      if(denied)return {blocked:true,error:'HTTP '+denied}
+      if(Date.now()-start<(job.minViewMs??12000))continue
       const current=await chrome.tabs.get(active)
       if(!current.url || current.url==='about:blank')continue
       const actual=new URL(current.url)

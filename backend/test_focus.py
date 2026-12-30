@@ -97,6 +97,19 @@ class FocusTest(unittest.TestCase):
         history[today-timedelta(days=1)]['reviews']=30
         self.assertFalse(f.assess(history,f.Rules(),today)['approved'])
 
+    def test_checkpoint_on_denial(self):
+        self.capture(self.product(1),self.product(2))
+        f.update('queue')
+        cid=self.capture()
+        cp=dict(pending=['1','2'],size=2,failed=[])
+        with self.sessions() as db, patch.object(c,'read_detail',side_effect=[self.product(1),c.RefreshablePage('HTTP 403')]):
+            f.collect(db,db.get(c.Capture,cid),cp,{},None,None,c.ChromeReader())
+        with self.sessions() as db:
+            row=db.get(c.Capture,cid)
+            saved=json.loads(row.checkpoint)
+            self.assertEqual((saved['last_item'],saved['pending']),('1',['2']))
+            self.assertIn('最后入库商品 1',row.error)
+
     def test_collect_reads_link_and_skips_same_day(self):
         self.capture(self.product(1),self.product(2))
         f.update('queue')
@@ -158,16 +171,16 @@ class FocusTest(unittest.TestCase):
             self.assertEqual(cp['failed'],[])
             self.assertEqual(cp['detail_notes'],{'1':'今日已更新','2':'今日已更新'})
 
-    def test_focus_defers_items_over_daily_cap(self):
+    def test_focus_ignores_old_daily_cap(self):
         self.capture(self.product(1),self.product(2))
         f.update('queue')
-        for left,pending in ((1,['1']),(0,[])):
+        for left in (1,0):
             cp=dict(day=str(date.today()),focus=True,failed=[])
             with self.sessions() as db, patch('backend.pacing.status',return_value={'left':left}), patch(
                     'backend.funnel.market_for',return_value=Mock(stock={})):
                 f.plan_details(db,cp)
-            self.assertEqual((cp['pending'],cp['size'],cp['skipped']),(pending,left,2-left))
-            self.assertEqual(cp['detail_notes']['2'],'超出今日额度，改日优先')
+            self.assertEqual((cp['pending'],cp['size'],cp['skipped']),(['1','2'],2,0))
+            self.assertEqual(cp['detail_notes']['2'],'等待补查')
 
     def test_rotation_orders_by_source_then_last_attempt(self):
         today=date.today()
@@ -210,3 +223,36 @@ class FocusTest(unittest.TestCase):
         self.assertEqual(f.competition(items,f.Rules(max_similar=14))('1')['pressure'],'相似款少')
         items['19']['price']=None
         self.assertEqual(f.competition(items,f.Rules(max_similar=14))('1')['pressure'],'样本不足')
+
+    def test_history_routes_cover_distinct_missing_members_only(self):
+        cid=self.capture()
+        root=c.HOME+'b/Bath-Bathroom-Vanities/N-test'
+        with self.sessions() as db:
+            for n,ids in enumerate(['123','234','456','78','12']):
+                url=root+'?Nao='+str(n*24)
+                c.save_page(db,cid,'hot',url,1,24,120,[self.product(i) for i in ids])
+            db.commit()
+            seen=[c.listing_url(root+'?Nao=72')]
+            routes=f.historical_pages(db,list('12345678'),seen)
+            self.assertEqual(len(routes),2)
+            self.assertEqual(set().union(*map(set,routes.values())),set('123456'))
+
+    def test_batch_skips_already_measured_targets(self):
+        cid=self.capture()
+        cp=dict(hot=['a','b'],pending=['1','2','3'],supplement_urls=['a','b'],
+                historical_targets={'a':['1','2'],'b':['2','3']})
+        with self.sessions() as db,patch.object(c,'read_listing',return_value=dict(
+                range=[1,3,3],items=[self.product(1),self.product(2),self.product(4)])) as read:
+            items={}
+            self.assertTrue(f.collect_hot(db,db.get(c.Capture,cid),cp,items,None,None,None))
+            self.assertEqual(set(items),{'1','2'})
+            self.assertEqual(read.call_count,1)
+
+    def test_store_incomplete_detail_does_not_navigate_twice(self):
+        from backend.chrome_reader import ZiniaoReader
+        cp=dict(size=1,pending=['1'])
+        with patch.object(c,'read_detail',return_value=None) as read:
+            result=f.focus_detail(Mock(),Mock(status='运行中'),cp,'s','session',ZiniaoReader('hd'),self.product(1))
+            self.assertIsNone(result)
+            self.assertEqual(read.call_count,1)
+            self.assertIn('未重复打开',cp['detail_notes']['1'])

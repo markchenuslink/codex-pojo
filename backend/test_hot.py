@@ -46,21 +46,29 @@ class CooldownTest(unittest.TestCase):
         self.enterContext(patch.object(agent_store,'DB',Path(root)/'agent.db'))
         self.enterContext(patch.dict(reader._last,clear=True))
 
-    def test_hd_stops_job_only_lowes_keeps_site_hold(self):
+    def test_denial_stops_current_job_without_site_timer(self):
         with patch.object(reader,'exchange',side_effect=reader.AccessBlocked('verification')):
             with self.assertRaises(reader.AccessBlocked):
                 reader.request('hd','https://www.homedepot.com/b/x')
             self.assertEqual(reader.cooling('hd'),0)
             with self.assertRaises(reader.AccessBlocked):
                 reader.request('lowes','https://www.lowes.com/pl/x')
-            self.assertGreater(reader.cooling('lowes'),0)
+            self.assertEqual(reader.cooling('lowes'),0)
+            self.assertFalse(reader.COOLDOWN_FILE.exists())
 
     def test_pages_are_spaced_even_after_errors(self):
         with patch.object(reader,'exchange',side_effect=ValueError('x')),patch.object(reader.time,'sleep') as sleep:
             for _ in range(2):
                 with self.assertRaises(ValueError): reader.request('lowes','https://www.lowes.com/pl/x')
         self.assertEqual(sleep.call_count,1)
-        self.assertGreater(sleep.call_args[0][0],reader.GAP[0]-1)
+        self.assertGreater(sleep.call_args[0][0],reader.ERROR_GAP-1)
+
+    def test_success_gap_counts_from_completion(self):
+        with patch.object(reader.time,'monotonic',side_effect=[100,105,110]), patch.object(
+                reader.random,'uniform',return_value=30), patch.object(reader.time,'sleep') as sleep:
+            for _ in range(2):
+                reader.request('lowes','https://www.lowes.com/pl/x',transport=lambda *_:{})
+            sleep.assert_called_once_with(25)
 
 
 class HomeDepotTest(unittest.TestCase):
@@ -91,6 +99,21 @@ class HomeDepotTest(unittest.TestCase):
                 focus.collect(db,row,cp,{},None,None,None)
             return row.status,row.error,json.loads(focus.get_plan(db).members),calls
 
+    def test_supplement_keeps_only_pending_valid_members(self):
+        url=next(iter(c.REVIEW_ROUTES))
+        rows=[card('1','A','Vanity'),card('2','B','Vanity'),card('3','C','Vanity',price=None)]
+        cp=dict(hot=[url],supplement_urls=[url],pending=['1','3'])
+        with self.Session() as db, patch.object(c,'read_listing',return_value=dict(range=[1,3,3],items=rows)):
+            row=c.Capture(store_id='',session_id='',target_id='',created_at=c.datetime.now(c.timezone.utc).isoformat(),
+                          status='运行中',giga_category=focus.CATEGORY,checkpoint=json.dumps(cp))
+            db.add(row)
+            db.commit()
+            self.assertTrue(focus.collect_hot(db,row,cp,{},None,None,None))
+            latest,history=focus.catalog(db)
+            self.assertEqual(set(latest),{'1'})
+            self.assertEqual(history['1'][date.today()]['source'],focus.SUPPLEMENT)
+            self.assertEqual(cp['last_item'],'1')
+
     def test_filters_and_records_samples(self):
         first=[card('1','ARIEL','Cambridge 72 in. White',499),card('2','ARIEL','Cambridge 60 in. Gray',489),
                card('3','ARIEL','Cambridge 54 in. Gray',172),card('4','Glacier Bay','31 in. White',3801),
@@ -108,17 +131,17 @@ class HomeDepotTest(unittest.TestCase):
         self.assertEqual((state,len(calls),members),('已暂停',2,{}))
         with self.Session() as db: self.assertIn('1',focus.catalog(db)[0])
 
-    def test_details_are_capped_and_manual_members_come_first(self):
+    def test_details_are_uncapped_and_manual_members_come_first(self):
         with self.Session() as db:
             old=[dict(card(str(n),f'B{n}',f'Old{n}'),captured_at='2026-01-01T00:00:00+00:00',source_category=focus.HOT) for n in range(100,110)]
             db.add(c.Capture(store_id='',session_id='',target_id='',created_at='2026-01-01T00:00:00+00:00',status='完成',
                              giga_category=focus.CATEGORY,data=json.dumps(old)))
             focus.get_plan(db).members=json.dumps({x['product_id']:'手动' if x['product_id']=='109' else '热款' for x in old}); db.commit()
-        with patch.object(pacing,'START',6): state,message,members,calls=self.run_job([[card('100','B100','Old 30 in.')]],['u'])
-        self.assertEqual(len(calls)-1,6)
+        state,message,members,calls=self.run_job([[card('100','B100','Old 30 in.')]],['u'])
+        self.assertEqual(len(calls)-1,9)
         self.assertEqual(calls[1],'109')
         self.assertNotIn('100',calls)
-        self.assertIn('缺测 3 款',message)
+        self.assertIn('缺测 0 款',message)
 
 
 class LowesTest(unittest.TestCase):

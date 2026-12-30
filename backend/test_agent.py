@@ -46,19 +46,12 @@ class RulesTest(Base):
         self.assertEqual((m['sold'],m['restocks'],m['transfers'],m['steady']),(9,1,1,True))
         self.assertEqual(stock_trend.measure({days[0]:5})['label'],'快照不足')
 
-    def test_quota_grows_when_clean_and_halves_when_denied(self):
-        def next_day():
-            with store.connect() as db: db.execute("UPDATE budget SET day='2000-01-01'")
-        for _ in range(pacing.START): pacing.spend('hd')
-        self.assertEqual(pacing.status('hd')['left'],0)
-        next_day()
-        self.assertEqual(pacing.status('hd')['quota'],pacing.START+pacing.STEP)
-        next_day()   # 没用满就不加
-        self.assertEqual(pacing.status('hd')['quota'],pacing.START+pacing.STEP)
+    def test_visit_counts_reset_daily(self):
+        pacing.spend('hd')
         pacing.denied('hd')
-        self.assertEqual(pacing.status('hd')['quota'],30)
-        next_day()
-        self.assertEqual(pacing.status('hd')['quota'],30)
+        self.assertEqual(pacing.status('hd'),dict(used=1,blocked=1))
+        with store.connect() as db: db.execute("UPDATE budget SET day='2000-01-01'")
+        self.assertEqual(pacing.status('hd'),dict(used=0,blocked=0))
 
     def test_detail_schedule_prefers_products_that_still_need_days(self):
         today = date.today()

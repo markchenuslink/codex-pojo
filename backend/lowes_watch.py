@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, model_validator
-from backend import funnel, pacing
+from backend import funnel, monitor_coverage as coverage
 
 
 PAGES_A_DAY = 3      # 每个自选类目每天读几个搜索入口，轮流进行
@@ -56,7 +56,6 @@ class Rules(BaseModel):
     min_stock: int = Field(20,ge=0,le=100000)
     new_reviews: int = Field(3,ge=1,le=1000)          # 新品通道的最少评论
     new_slots: int = Field(10,ge=0,le=200)            # 新品通道每次最多入围
-    detail_limit: int = Field(200,ge=0,le=200)        # 每日详情上限，实际额度由 pacing 调整
     v: int = 2
 
     @model_validator(mode='before')
@@ -73,6 +72,7 @@ def init(db):
         CREATE TABLE IF NOT EXISTS watchlist(pid TEXT PRIMARY KEY, joined TEXT, approved TEXT);
         CREATE TABLE IF NOT EXISTS dismissed(pid TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS hot_reads(day TEXT, url TEXT, count INTEGER, PRIMARY KEY(day,url));
+        CREATE TABLE IF NOT EXISTS watch_checkpoint(day TEXT PRIMARY KEY, last_item TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS samples(pid TEXT, day TEXT, body TEXT, PRIMARY KEY(pid,day));
         CREATE TABLE IF NOT EXISTS giga_picks(sku TEXT, pid TEXT, day TEXT, evidence TEXT, PRIMARY KEY(sku,pid));
         CREATE TABLE IF NOT EXISTS watch_config(id INTEGER PRIMARY KEY, rules TEXT, last TEXT,
@@ -151,7 +151,9 @@ def history(db,pid,joined):
 def record(db,pid,data,today):
     member=db.execute('SELECT * FROM watchlist WHERE pid=? AND approved IS NULL',(pid,)).fetchone()
     if not member or not valid(data) or data.get('id')!=pid: return False
-    db.execute('INSERT OR IGNORE INTO samples VALUES(?,?,?)',(pid,str(today),json.dumps(data)))
+    inserted=db.execute('INSERT OR IGNORE INTO samples VALUES(?,?,?)',(pid,str(today),json.dumps(data)))
+    if inserted.rowcount:
+        db.execute('INSERT OR REPLACE INTO watch_checkpoint(day,last_item) VALUES(?,?)',(str(today),pid))
     rules=Rules.model_validate_json(db.execute('SELECT rules FROM watch_config').fetchone()[0])
     samples=history(db,pid,member['joined'])
     metrics=assess(samples,rules,today)
@@ -212,20 +214,30 @@ def category_pages(database,day):
     from backend import lowes
     with database() as db:
         urls=lowes.splits(db)
-        if urls and lowes.source(db)!=scope.current.get().search: urls=[lowes.source(db),*urls]
+        if not urls and not db.execute('SELECT 1 FROM entries LIMIT 1').fetchone() and db.execute(
+                'SELECT 1 FROM watchlist WHERE approved IS NULL LIMIT 1').fetchone():
+            urls=[lowes.source(db)]
+        if urls and lowes.source(db) not in urls and lowes.source(db)!=scope.current.get().search: urls=[lowes.source(db),*urls]
         last={r[0]:r[1] for r in db.execute('SELECT url,max(day) FROM hot_reads GROUP BY url')}
     read=[u for u in urls if last.get(u)==str(day)]
     rest=sorted((u for u in urls if u not in read),key=lambda u:last.get(u,''))
     return read+rest[:max(0,PAGES_A_DAY-len(read))]
 
 
-def read_page(reader,url):
+def read_page(reader,url,*,with_next=False):
     """One popularity-ordered page as product rows, checked against the address that was asked for."""
     if not scope.hd():
         result=reader.lowes(url,'',lambda:False)
         same=(result.get('term')==parse_qs(urlsplit(url).query)['searchTerm'][0] if urlsplit(url).path=='/search' else
               filters(result.get('root'))==filters(url))
-        if not same or result.get('offset')!=0: raise ValueError('热款榜单页面不符')
+        offset=int(parse_qs(urlsplit(url).query).get('offset',['0'])[0])
+        if not same or result.get('offset')!=offset: raise ValueError('热款榜单页面不符')
+        if with_next:
+            link=urlsplit(result.get('next') or '')
+            more=(link.scheme=='https' and link.netloc=='www.lowes.com'
+                  and link.path.startswith('/pl/') and filters(link.path)==filters(url)
+                  and parse_qs(link.query).get('offset')==[str(offset+24)])
+            return result['rows'],more
         return result['rows']
     from backend import hd_selection
     result=reader.hd(url)
@@ -265,13 +277,64 @@ def read_hot(database,reader,day):
                 failed.append(f'第 {i+1} 页 {str(exc)[:70]}')
                 continue
             for row in rows:
-                if reviewed(row): found[row['id']]=dict(row,pace=leaders.monthly_reviews(row,datetime.now().timestamp()))
+                if reviewed(row) and (valid(row) or not valid(found.get(row['id'],{}))):
+                    found[row['id']]=dict(row,pace=leaders.monthly_reviews(row,datetime.now().timestamp()))
             with database() as db:
                 db.execute('INSERT OR REPLACE INTO hot_reads VALUES(?,?,?)',(str(day),url,len(rows)))
     finally:
         # Pages already read stay useful even when a later page is denied.
         added=store_hot(database,found,day) if found else 0
     return added,failed
+
+
+def supplement(database,reader,day):
+    """Only fill absent samples. Never add candidates or change the watchlist."""
+    from backend import lowes
+    if scope.current.get(): return 0
+    with database() as db:
+        done={r[0] for r in db.execute('SELECT url FROM hot_reads WHERE day=?',(str(day),))}
+        extra={u for u in done-set(hot_pages()) if 'offset' not in parse_qs(urlsplit(u).query)}
+        remaining=coverage.PAGE_LIMIT-len(extra)
+        if remaining<=0: return 0
+        missing={r['pid']:json.loads(r['body']) for r in members(db)
+                 if not r['approved'] and r['body'] and str(day) not in history(db,r['pid'],r['joined'])}
+    if not missing: return 0
+    routes={int(name.split()[0]):url for name,url in lowes.ROOTS[1:]}
+    urls=[] if lowes.CATEGORY in done else [lowes.CATEGORY]
+    urls+=coverage.by_width((x.get('title') for x in missing.values()),routes,remaining-len(urls),done)
+    added=0
+    # Only follow productive lists. Build each URL from our own known root.
+    queue=[(root,1) for root in urls]
+    while queue and missing:
+        root,page=queue.pop(0)
+        url=lowes.page_url(root,page)
+        if url in done: continue
+        with database() as db:
+            if db.execute('SELECT running FROM watch_config').fetchone()[0]!=1: break
+            db.execute("UPDATE watch_config SET message=?", (f'紫鸟 · 名单补测，已补 {added} 款',))
+        before=added
+        try:
+            rows,more=read_page(reader,url,with_next=True)
+        except AccessBlocked:
+            raise
+        except ValueError as exc:
+            if page==1 or str(exc)!="热款榜单页面不符": raise
+            continue
+        if date.today()!=day: raise ValueError('已跨日，停止监测')
+        with database() as db:
+            for row in rows:
+                pid=str(row.get('id',''))
+                if pid not in missing or not valid(row): continue
+                if urlsplit(row.get('url') or '').path.rstrip('/').split('/')[-1]!=pid: continue
+                data={k:row[k] for k in ('id','price','rating','reviews')}
+                if record(db,pid,data,day):
+                    missing.pop(pid)
+                    added+=1
+            db.execute('INSERT INTO hot_reads VALUES(?,?,?)',(str(day),url,len(rows)))
+        done.add(url)
+        if more and added-before>=2 and page<25:
+            queue.append((root,page+1))
+    return added
 
 
 def earlier(db,job):
@@ -281,7 +344,7 @@ def earlier(db,job):
 
 
 def plan_details(db,rows,day):
-    """Today's detail pages in priority order, within the site's adaptive allowance."""
+    """Today's detail pages in priority order, without a daily cap."""
     rules=Rules.model_validate_json(db.execute('SELECT rules FROM watch_config').fetchone()[0])
     platform=selection.platform_key()
     market=funnel.market_for(selection.catalog(db),platform)
@@ -297,10 +360,7 @@ def plan_details(db,rows,day):
             funnel.remember(platform,scope.category(),item,result)
         todo[r['pid']]=item
         entries.append(dict(id=r['pid'],manual=False,state=state,days={date.fromisoformat(d) for d in samples}))
-    allowance=pacing.status(platform,rules.detail_limit)
-    # 自选类目平分额度，避免排在前面的类目用光
-    share=max(5,allowance['quota']//max(1,scope.count(platform))) if scope.current.get() else allowance['left']
-    ids,waiting,idle=funnel.schedule(entries,day,min(allowance['left'],share))
+    ids,waiting,idle=funnel.schedule(entries,day)
     return [todo[i] for i in ids],waiting,idle
 
 
@@ -328,21 +388,23 @@ def store_hot(database,found,day):
 
 
 def run(database,guard):
-    reader=ChromeReader()
+    from backend.chrome_reader import ziniao_monitor, ZiniaoReader
+    reader=ZiniaoReader('hd' if scope.hd() else 'lowes') if ziniao_monitor() else ChromeReader()
     day=date.today()
     done=miss=0
     message='监测结束'
     try:
+        if isinstance(reader,ZiniaoReader): reader.open()
         if not scope.current.get() or category_pages(database,day):
             added,failed=read_hot(database,reader,day)
             message=f'热款新入围 {added} 款'+(f' · 榜单读取失败 {len(failed)} 页（{failed[0]}）' if failed else '')
+        if isinstance(reader,ZiniaoReader) and not scope.current.get():
+            message+=f' · 名单补测 {supplement(database,reader,day)} 款'
         with database() as db:
             rows=[r for r in members(db) if not r['approved']]
             pending=sum(str(day) not in history(db,r['pid'],r['joined']) for r in rows)
             done=len(rows)-pending
             todo,miss,idle=plan_details(db,rows,day)
-        if idle: message+=f' · {idle} 款无货源或无利润，不占详情额度'
-        if miss: message+=f' · {miss} 款超出今日额度，排到明天'
         if not todo:
             if not pending: message+=' · 今日已全部采齐'
             return
@@ -363,6 +425,17 @@ def run(database,guard):
     finally:
         try:
             with database() as db:
+                if isinstance(reader,ZiniaoReader):
+                    message='紫鸟 · '+message
+                # Recount even when denial occurred before the detail queue was built.
+                total,done=db.execute("""SELECT count(*),count(s.pid) FROM watchlist w
+                    LEFT JOIN samples s ON s.pid=w.pid AND s.day=? AND s.day>=w.joined
+                    WHERE w.approved IS NULL""",(str(day),)).fetchone()
+                miss=total-done
+                last=db.execute('SELECT last_item FROM watch_checkpoint WHERE day=?',(str(day),)).fetchone()
+                message+=f' · 今日最后入库商品 {last[0]}' if last else ' · 今日尚无监测样本'
                 db.execute('UPDATE watch_config SET running=0,message=?',(f'{message} · 有效 {done} · 缺测 {miss}',))
         finally:
-            guard.release()
+            try:
+                if isinstance(reader,ZiniaoReader): reader.close()
+            finally: guard.release()

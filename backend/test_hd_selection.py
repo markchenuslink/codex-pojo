@@ -86,14 +86,14 @@ class HomeDepotTest(unittest.TestCase):
         f.plan_details(self.db,cp)
         self.assertEqual((cp['pending'],cp['measured']),(['2'],1))
 
-    def test_products_without_a_source_use_no_page_quota(self):
+    def test_products_without_a_source_run_last(self):
         self.record([self.item('1'),self.item('2',title='60-in Black Double Sink Bathroom Vanity with Quartz Top')])
         plan=f.get_plan(self.db)
         plan.members='{"1":"热款","2":"热款"}'
         self.db.commit()
         cp=dict(day=str(date.today()))
         f.plan_details(self.db,cp)
-        self.assertEqual((cp['pending'],cp['idle']),(['1'],1))
+        self.assertEqual((cp['pending'],cp['idle']),(['1','2'],0))
 
     def test_daily_chrome_provider(self):
         from backend import hd_daily
