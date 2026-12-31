@@ -18,3 +18,4 @@ backend/listing_guide.md
 market_categories/
 .DS_Store
 .agent/
+.listing-chat/

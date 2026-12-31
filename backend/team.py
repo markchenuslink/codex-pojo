@@ -92,7 +92,7 @@ def allowed(role, method, path, grants=CAPS):
         return bool(re.fullmatch(
             r'/api/(selection/run|agent/(decide|verdict)|listings(/\d+/(generate|review))?|'
             r'competitors/(category-runs|captures(/\d+/(pause|resume))?)|'
-            r'sheets/(import|excel|images|fields|xlsx|templates/(list|preview)|'
+            r'sheets/(import|excel|chat/(open|state|templates|file|use|template|plan|send|apply)|images|fields|xlsx|templates/(list|preview)|'
             r'review/(settings|queue|progress|control|export|generate|identify|ocr)))|'
             r'(/api/hd|/lowes)(/categories)?/(jobs(/\d+/(pause|resume))?|watch/(fill|run|stop))', path))
     return method == 'PUT' and bool(re.fullmatch(

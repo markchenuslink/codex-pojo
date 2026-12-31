@@ -442,6 +442,8 @@ def register(app,db,Product,giga_post):
 
     from backend import listing_excel
     listing_excel.register(app,db,Product,giga_post,load)
+    from backend import listing_chat
+    listing_chat.register(app,db,Product,giga_post)
 
     @app.post('/api/sheets/{kind}')
     def export(kind:str,edits:list[Edit]):

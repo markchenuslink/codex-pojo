@@ -6,6 +6,7 @@ import { post } from '../sheetsApi'
 import { api } from '../api'
 import ListingAgents from './ListingAgents.vue'
 import ListingExcel from './ListingExcel.vue'
+import ListingChat from './ListingChat.vue'
 import ListingScope from './ListingScope.vue'
 import ListingReview from './ListingReview.vue'
 const audit=ref<InstanceType<typeof ListingReview>>()
@@ -237,7 +238,7 @@ async function imported(data:any){
   warning.value=[data.warning,data.missing?.length?'收藏夹未找到 '+data.missing.join('、'):''].filter(Boolean).join('。')
   if(!data.items.length)return
   const id=data.items[0].key
-  const title=(data.layout?.sheet||data.items[0].category)+' · '+new Date().toLocaleString('zh-CN',{hour12:false})
+  const title=(data.title||data.layout?.sheet||data.items[0].category)+' · '+new Date().toLocaleString('zh-CN',{hour12:false})
   for(const row of data.items){row.projectId=id;row.projectName=title}
   drafts.value.unshift(...data.items)
   project.value=id
@@ -342,6 +343,7 @@ async function rename(table:any){
       <button :class="{active:!review}" @click="review=false">云仓选品</button>
       <button :class="{active:review}" @click="review=true">产品表草稿 <b>{{projects.length}} 张</b></button>
       <span class="grow"/>
+      <ListingChat :disabled="!!busy||!agentsReady" @imported="imported"/>
       <ListingExcel :model="aiName" :disabled="!!busy||!agentsReady" @imported="imported"><ListingAgents v-model:reader="reader" v-model:writer="writer" :model="model" :configured="configured" :disabled="!!busy||!agentsReady"/></ListingExcel>
       <el-button :icon="Plus" @click="paste=true">批量粘贴 SKU</el-button>
     </div>

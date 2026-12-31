@@ -168,6 +168,8 @@ Use one quote per field, no prose or reasoning. Missing facts MUST be empty stri
 def run_item(r,options,load,analyze,ocr,progress,saved=None):
     saved=Saved() if saved is None else saved
     d,layout=load(r)
+    if d.get('_requirement'):       # 对话制表里写的文案要求
+        options=options.model_copy(update={'direction':d['_requirement'][:500]})
     report=analyze(r,d,layout)
     report['all_fields']=report['fields']
     scope=getattr(r,'scope',None)

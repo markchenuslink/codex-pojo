@@ -135,6 +135,71 @@ def pictures(file, sheet, rows=None):
     return result
 
 
+def create(file,info,rows,s,Product,giga_post,name='',sheet='',header_row=0,headers=None,arrange=None,requirement=''):
+    """Turn product rows into drafts. With arrange, rows are laid out in the columns of another template."""
+    from backend.listing_review import copy_key
+    products={p.sku.upper():p for p in s.query(Product).filter(func.upper(Product.sku).in_(list(rows)))}
+    given=info['headers']
+    headers=list(headers or given)
+    roles=[copy_key(ps.normalize(h)) for h in headers]
+    try:
+        assets=asset_links(file,info['sheet'],given,rows)
+        photos=pictures(file,info['sheet'],{r[0] for r in rows.values()})
+    except Exception as e:
+        raise HTTPException(422,'内嵌图片读取失败，请检查工作簿') from e
+    if not arrange:
+        for h in COPY:
+            if copy_key(ps.normalize(h)) not in roles:
+                headers.append(h)
+                roles.append(copy_key(ps.normalize(h)))
+    if not arrange and photos and not any(label(h) in ('图片','产品图片','主图','image') for h in headers):
+        headers.append('图片')
+    from backend.listing_detail import fetch
+    keys=[products[k].sku if k in products else row[1] for k,row in rows.items()]
+    details,warning=fetch(giga_post,keys) if giga_post else ({},'')
+    uid=uuid.uuid4().hex
+    category='Excel · '+(name or info['sheet'])+' · '+uid[:8]
+    layout=ps.Layout(name=category,category=category,sheet=sheet or info['sheet'],header_row=header_row or info['header'],headers=headers)
+    items=[]
+    with closing(sqlite3.connect(ps.DB)) as conn,conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, source TEXT)')
+        conn.execute('INSERT INTO layouts VALUES (?,?,?,?)',(uid,category,category,layout.model_dump_json()))
+        for k,(n,sku,vals) in rows.items():
+            fields={label(h):v for h,v in zip(given,vals) if h and v is not None and str(v).strip() not in UNKNOWN}
+            if arrange:
+                vals=arrange(vals)
+            for i,h in enumerate(headers[:len(vals)]):
+                if label(h) in ('图片','产品图片','主图','image') and re.match(r'^=?(?:_xlfn\.)?DISPIMG\(',str(vals[i]),re.I):
+                    vals[i]=None
+            d=dict(details.get(k,{}))
+            p=products.get(k)
+            text={role:str(v) for role,v in zip(roles,vals) if role and v is not None and str(v).strip() not in UNKNOWN}
+            title=text.get('title') or fields.get('产品名') or fields.get('名称') or fields.get('name') or ''
+            proxy=SimpleNamespace(sku=sku,category=category,name=str(title or getattr(p,'name','')),
+                **{a:getattr(p,a,None) for a in ('seller','price','discounted_price','updated','image_url')})
+            if not d.get('_detail'):
+                d['characteristics']=[str(v) for h,v in fields.items() if h in ('产品详情','商品描述','features','产品特性')]
+            item=ps.draft(proxy,d)
+            if n in photos:
+                item['images'].insert(0,photos[n])
+            item['notes']=[f"Excel · {info['sheet']} 第 {n} 行。公式仅读取缓存值，空白费用须人工核对。"]
+            if k not in products:
+                item['notes'].append('本地收藏夹未匹配，请核对商品身份')
+            if len(text.get('title',''))>120:
+                item['notes'].append('原标题超过 120 字符，请核对 AI 标题与原表')
+            item['title']=text.get('title',item['title'])[:120]
+            item['summary']=text.get('summary','')[:4000]
+            item['highlights']=[text.get('h'+str(j),'') for j in range(1,4)]
+            item['bullets']=[text.get('bullet'+str(j),'') for j in range(1,10)]
+            source=dict(d,sku=sku,_category=category,_seller=item['seller'],_images=item['images'],
+                _original=item['original'],_price=item['price'],_sale=item['sale'],_notes=item['notes'],
+                _time=item['generated'],_updated=item['updated'],_initial={a:item[a] for a in ("title","highlights","summary","bullets")},_excel=vals,_headers=headers,_requirement=requirement,_asset_links=assets.get(n,[]),
+                _kind=getattr(p,'category',None) or str(fields.get('产品名') or ('Storage Furniture' if '储物柜' in category else 'Product')))
+            conn.execute('INSERT INTO drafts VALUES (?,?)',(item['key'],json.dumps(source,default=str,ensure_ascii=False)))
+            items.append(item)
+    return dict(items=items,layout=dict(layout.model_dump(),id=uid),missing=[],warning=warning)
+
+
 def register(app,db,Product,giga_post,load):
     @app.post('/api/sheets/excel')
     def excel(file:UploadFile,sheet:str='',header:int=0,commit:bool=False,exclude:str=Form('[]'),s=Depends(db)):
@@ -168,56 +233,4 @@ def register(app,db,Product,giga_post,load):
             result=load(ps.Batch(skus=ids),s)
             result['missing']=[k for k in rows if k not in products]
             return result
-        try:
-            assets=asset_links(file.file,info['sheet'],headers,rows)
-            photos=pictures(file.file,info['sheet'],{r[0] for r in rows.values()})
-        except Exception as e:
-            raise HTTPException(422,'内嵌图片读取失败，请检查工作簿') from e
-        for h in COPY:
-            if copy_key(ps.normalize(h)) not in roles:
-                headers.append(h)
-                roles.append(copy_key(ps.normalize(h)))
-        if photos and not any(label(h) in ('图片','产品图片','主图','image') for h in headers):
-            headers.append('图片')
-        from backend.listing_detail import fetch
-        keys=[products[k].sku if k in products else row[1] for k,row in rows.items()]
-        details,warning=fetch(giga_post,keys) if giga_post else ({},'')
-        uid=uuid.uuid4().hex
-        category='Excel · '+info['sheet']+' · '+uid[:8]
-        layout=ps.Layout(name=category,category=category,sheet=info['sheet'],header_row=info['header'],headers=headers)
-        items=[]
-        with closing(sqlite3.connect(ps.DB)) as conn,conn:
-            conn.execute('CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY, source TEXT)')
-            conn.execute('INSERT INTO layouts VALUES (?,?,?,?)',(uid,category,category,layout.model_dump_json()))
-            for k,(n,sku,vals) in rows.items():
-                for i,h in enumerate(headers[:len(vals)]):
-                    if label(h) in ('图片','产品图片','主图','image') and re.match(r'^=?(?:_xlfn\.)?DISPIMG\(',str(vals[i]),re.I):
-                        vals[i]=None
-                d=dict(details.get(k,{}))
-                p=products.get(k)
-                fields={label(h):v for h,v in zip(headers,vals) if h and v is not None and str(v).strip() not in UNKNOWN}
-                text={role:str(v) for role,v in zip(roles,vals) if role and v is not None and str(v).strip() not in UNKNOWN}
-                name=text.get('title') or fields.get('产品名') or fields.get('名称') or fields.get('name') or ''
-                proxy=SimpleNamespace(sku=sku,category=category,name=str(name or getattr(p,'name','')),
-                    **{a:getattr(p,a,None) for a in ('seller','price','discounted_price','updated','image_url')})
-                if not d.get('_detail'):
-                    d['characteristics']=[str(v) for h,v in fields.items() if h in ('产品详情','商品描述','features','产品特性')]
-                item=ps.draft(proxy,d)
-                if n in photos:
-                    item['images'].insert(0,photos[n])
-                item['notes']=[f"Excel · {info['sheet']} 第 {n} 行。公式仅读取缓存值，空白费用须人工核对。"]
-                if k not in products:
-                    item['notes'].append('本地收藏夹未匹配，请核对商品身份')
-                if len(text.get('title',''))>120:
-                    item['notes'].append('原标题超过 120 字符，请核对 AI 标题与原表')
-                item['title']=text.get('title',item['title'])[:120]
-                item['summary']=text.get('summary','')[:4000]
-                item['highlights']=[text.get('h'+str(j),'') for j in range(1,4)]
-                item['bullets']=[text.get('bullet'+str(j),'') for j in range(1,10)]
-                source=dict(d,sku=sku,_category=category,_seller=item['seller'],_images=item['images'],
-                    _original=item['original'],_price=item['price'],_sale=item['sale'],_notes=item['notes'],
-                    _time=item['generated'],_updated=item['updated'],_initial={a:item[a] for a in ("title","highlights","summary","bullets")},_excel=vals,_headers=headers,_asset_links=assets.get(n,[]),
-                    _kind=getattr(p,'category',None) or str(fields.get('产品名') or ('Storage Furniture' if '储物柜' in category else 'Product')))
-                conn.execute('INSERT INTO drafts VALUES (?,?)',(item['key'],json.dumps(source,default=str,ensure_ascii=False)))
-                items.append(item)
-        return dict(items=items,layout=dict(layout.model_dump(),id=uid),missing=[],warning=warning)
+        return create(file.file,info,rows,s,Product,giga_post)
