@@ -3,7 +3,11 @@ from backend import hot as leaders
 from backend.competition import competition
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from contextlib import closing
+from functools import lru_cache
+from pathlib import Path
 import json
+import sqlite3
 import threading
 import time
 from urllib.parse import urlparse
@@ -20,6 +24,8 @@ CATEGORY = 'Bathroom Vanities'
 SOURCE = '重点监测详情'
 HOT = '热款榜单'
 SUPPLEMENT = '名单补测'
+MAC = 'Mac 定向'
+BRIDGE = Path(__file__).resolve().parents[1]/'.team'/'bridge.db'
 # 官网 "4 & Up"（bwo5o）筛选；bwo5q 是仅 5 星，会漏掉评论多的热款，再按宽度切分；每页一次更新 24 款，避免逐个打开详情。
 _RATED = c.HOME + 'b/Bath-Bathroom-Vanities/Highly-Rated/'
 HOT_PAGES = {
@@ -109,6 +115,40 @@ def assess(history, rules, today):
                 approved=not reasons, verdict='、'.join(reasons) or '达到推荐标准')
 
 
+@lru_cache(maxsize=4096)
+def mac_batch(path,ref):
+    """One uploaded SKU batch. Batches never change after upload, so each is parsed once."""
+    with closing(sqlite3.connect(Path(path).as_uri()+'?mode=ro',uri=True)) as db:
+        raw,received = db.execute('SELECT payload,received FROM hd_trials WHERE ref=?',(ref,)).fetchone()
+    batch = json.loads(raw.decode('utf-8-sig') if isinstance(raw,bytes) else raw)
+    if batch.get('mode')!='sku' or batch.get('category')!='bathroom-vanities': return ()
+    # The Mac clock may run ahead: a batch cannot have been read after it arrived.
+    stamp = min(datetime.fromisoformat(batch['collected_at']).timestamp(),received)
+    stamp = datetime.fromtimestamp(stamp).astimezone()
+    out = []
+    for row in batch['records']:
+        item = {k:row.get(k) for k in ('url','title','brand','model',*c.METRICS)}
+        item.update(product_id=str(row.get('id') or ''),image_url=row.get('image'),captured_at=stamp.isoformat(),source=MAC)
+        numbers = all(isinstance(item[k],(int,float)) and not isinstance(item[k],bool) for k in c.METRICS)
+        if numbers and valid(item) and item['rating']>0 and link_ok(item): out.append((item['product_id'],stamp,item))
+    return tuple(out)
+
+
+def mac_details():
+    """Product pages read by the Mac. A damaged bridge file must not stop local monitoring."""
+    if not BRIDGE.exists(): return
+    try:
+        with closing(sqlite3.connect(BRIDGE.as_uri()+'?mode=ro',uri=True,timeout=5)) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='hd_trials'").fetchone(): return
+            refs = [r for r, in db.execute("SELECT ref FROM hd_trials WHERE ref LIKE 'hd-sku-%' AND received>? ORDER BY received",
+                                           (time.time()-180*86400,))]
+    except sqlite3.Error:
+        return
+    for ref in refs:
+        try: yield from mac_batch(str(BRIDGE),ref)
+        except (sqlite3.Error,ValueError,KeyError,TypeError,AttributeError): continue
+
+
 def catalog(db):
     latest,history = {},defaultdict(dict)
     for pid,stamp,item in c.observations(db,CATEGORY):
@@ -119,6 +159,12 @@ def catalog(db):
             old = history[pid].get(stamp.date())
             if not old or old['captured_at'] < item['captured_at']:
                 history[pid][stamp.date()] = item
+    # Mac pages only extend the daily trend of products already known here.
+    for pid,stamp,item in mac_details():
+        if pid not in latest: continue
+        old = history[pid].get(stamp.date())
+        if not old or datetime.fromisoformat(old['captured_at'])<stamp:
+            history[pid][stamp.date()] = {**latest[pid],**{k:v for k,v in item.items() if v is not None}}
     return latest,history
 
 
@@ -209,7 +255,7 @@ def focus_history(pid:str):
         day = min(points)
         while day <= date.today():
             item = points.get(day,{})
-            result.append(dict(day=str(day),source=SOURCE,status='有效' if item else '缺测',
+            result.append(dict(day=str(day),source=MAC if item.get('source')==MAC else SOURCE,status='有效' if item else '缺测',
                                **{k:item.get(k) for k in (*c.METRICS,'captured_at')}))
             day += timedelta(days=1)
         return result

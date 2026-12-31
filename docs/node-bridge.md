@@ -2,7 +2,7 @@
 
 仅供单台受信任的 Mac 和模拟数据使用。不要将服务暴露到公网。首次配对信任已指定的 Tailscale 对端设备，该设备上的其他进程也可能先配对，因此限单用户可信主机。服务器启动后的首次登记窗口为 24 小时。配对完成后凭证持续有效，停止服务可立即阻断访问。
 
-Windows 在 .team/bridge-host.txt 写入本机 Tailscale IPv4，在 .team/nodes.json 中登记 mac-mini 的 ip 字段。防火墙只允许该来源访问 TCP 8743。运行 python -m backend.node_bridge，核实输出的 SHA-256 证书指纹并通过可信渠道交给 Mac。服务不自动随系统启动。
+Windows 在 .team/bridge-host.txt 写入本机 Tailscale IPv4，在 .team/nodes.json 中登记 mac-mini 的 ip 字段。防火墙只允许该来源访问 TCP 8743。运行 python -m backend.node_bridge，核实输出的 SHA-256 证书指纹并通过可信渠道交给 Mac。双击 install-node-bridge.bat 可注册计划任务：登录后在后台运行，每分钟检查一次，退出后自动重开，日志在 .team/bridge.log。更新代码后再运行一次即可换成新版本。
 
 Mac 在项目根目录运行 python3 mac/bridge_check.py 主机IP 证书指纹。无需第三方库。首次 POST /v1/pair 自动领用 POJO_NODE_TOKEN，保存到 ~/.config/pojo-node/POJO_NODE_TOKEN，权限 0600。后续优先使用同名环境变量，其次读取该文件。禁止回显、提交或发送凭证。配对冲突或证书指纹不匹配时停止并联系管理员。
 
@@ -20,6 +20,6 @@ POST /v1/hd-trials 使用 Bearer 凭证、Content-Type application/json、Idempo
 
     .venv/bin/python -m mac.plan_worker HOST PIN
 
-HOST 是中央服务的 Tailscale IPv4，PIN 是已核实的 SHA-256 证书指纹。保持进程运行，每分钟检查一次计划。使用已有采集后端，不执行任意命令。计划默认为关闭，Windows 时间达到执行时刻后，允许当日补领一次。两台机器都应停用同类本机列表计划。中央冷却、同日拦截、平台忙碌或无法确认中央状态时不下发。采集中停用计划仅影响后续任务。中断进程后当天不会自动重采。上传失败后本地 pending-hd.json 在下次轮询时重试，原始采集记录保留在 Mac 后端。结果存入独立复核表。采集提示词不作为脚本执行。
+HOST 是中央服务的 Tailscale IPv4，PIN 是已核实的 SHA-256 证书指纹。保持进程运行，每 5 秒检查一次计划。使用已有采集后端，不执行任意命令。计划默认为关闭，Windows 时间达到执行时刻后，允许当日补领一次。两台机器都应停用同类本机列表计划。中央冷却、同日拦截、平台忙碌或无法确认中央状态时不下发。采集中停用计划仅影响后续任务。中断进程后当天不会自动重采。上传失败后本地 pending-hd.json 在下次轮询时重试，原始采集记录保留在 Mac 后端。结果存入独立复核表。采集提示词不作为脚本执行。
 
 Mac 每天最多读 6 个列表页（mac/plan_worker.py 的 MAX_PAGES），读满即暂停并回传。遇到 403 时先上报“受限停止”，停止本次任务并由中央登记，再把已采到的商品以 partial- 开头的编号传入复核表。不要靠缩短间隔或换机器补量，数量不够时用多天累积。

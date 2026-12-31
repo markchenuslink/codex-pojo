@@ -138,12 +138,17 @@ def main():
         deliver(data,post,upload)
         pending.unlink()
 
+    last=''
     while True:
         try:
             run(args.host,args.pin,folder,worker=cycle)
+            state='connected'
         except Exception as exc:
-            print('Mac worker:',type(exc).__name__,flush=True)
-        time.sleep(60)
+            state=type(exc).__name__
+        if state!=last:    # 同一情况只记一次日志
+            print('Mac worker:',state,flush=True)
+            last=state
+        time.sleep(5)
 
 
 if __name__=='__main__':

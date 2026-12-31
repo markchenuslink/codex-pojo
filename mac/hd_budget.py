@@ -1,4 +1,4 @@
-"""这台 Mac 上所有 Home Depot 采集共用一把锁和一本页数账：主机任务、SKU 定向、尺寸轮换不会同时跑，合计不超每小时上限。"""
+"""这台 Mac 上所有 Home Depot 采集共用一把锁和一本页数账：主机任务、SKU 定向、尺寸轮换不会同时跑。"""
 import json
 import os
 import time
@@ -6,7 +6,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 FOLDER = Path(os.environ.get('HD_BUDGET_DIR', Path.home()/'.config'/'pojo-node'))
-HOURLY = 6
+HOURLY = 0             # 每小时最多打开几页；0 表示不限
+UNLIMITED = 99         # 不限时对外显示的剩余页数
 WINDOW = 3600
 
 
@@ -27,7 +28,7 @@ def record(source, count=1):
 
 
 def left():
-    return max(0, HOURLY-len(_pages()))
+    return max(0, HOURLY-len(_pages())) if HOURLY else UNLIMITED
 
 
 @contextmanager

@@ -5,7 +5,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Literal
 
 from fastapi import HTTPException, Request
@@ -16,6 +16,7 @@ from backend.market_scope import DEFAULT
 
 SIZES = (24, 30, 36, 48, 60, 72)
 WAITING = '待领取'
+RETRIES, RETRY_AFTER = 2, 1800     # 每轮里没采到的商品隔半小时补采，最多补两次
 
 
 class Settings(BaseModel):
@@ -28,6 +29,7 @@ class Settings(BaseModel):
 class Directed(BaseModel):
     """定时定向采集：指定编号每次都采，其余名额按标准从监测列表或商品库里挑。"""
     enabled: bool = False
+    full: bool = True                                 # 每天把重点监测列表全部跑一轮；关掉才按下面的标准挑
     at: str = Field('09:00', pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
     every: Literal[1, 2, 3, 7] = 1                    # 隔几天采一次
     limit: int = Field(12, ge=1, le=60)
@@ -75,6 +77,8 @@ class Status(BaseModel):
     hold: str = Field('', max_length=60)
     pause_until: float = 0
     last: str = Field('', max_length=160)
+    rest_until: float = 0
+    rest_why: str = Field('', max_length=40)
 
 
 class Sync(BaseModel):
@@ -102,6 +106,8 @@ def setup(connect):
             actor TEXT, added REAL, updated REAL);
         CREATE TABLE IF NOT EXISTS mac_directed(id INTEGER PRIMARY KEY, body TEXT, actor TEXT, updated REAL,
             last_day TEXT DEFAULT '', note TEXT DEFAULT '');
+        CREATE TABLE IF NOT EXISTS mac_round(id INTEGER PRIMARY KEY, started REAL, since REAL, manual INTEGER);
+        CREATE TABLE IF NOT EXISTS mac_round_tries(pid TEXT PRIMARY KEY, n INTEGER);
         """)
 
 
@@ -121,6 +127,75 @@ def due(cfg, last_day, now):
             and (not last_day or (now.date()-date.fromisoformat(last_day)).days >= cfg.every))
 
 
+def watched(root):
+    """重点监测列表里的商品编号。"""
+    if not (root/'data.db').exists():
+        return set()
+    with closing(sqlite3.connect((root/'data.db').as_uri()+'?mode=ro', uri=True)) as main:
+        if not main.execute("SELECT 1 FROM sqlite_master WHERE name='competitor_focus_plans'").fetchone():
+            return set()
+        row = main.execute('SELECT members FROM competitor_focus_plans WHERE id=1').fetchone()
+    return {p for p in json.loads(row[0]) if re.fullmatch(r'\d{6,12}', p)} if row else set()
+
+
+def start_round(db, now, manual):
+    """定时开始的一轮，当天已采过的算完成；手动开始的一轮全部重采。"""
+    since = now if manual else datetime.combine(now.date(), datetime.min.time())
+    db.execute('INSERT OR REPLACE INTO mac_round VALUES(1,?,?,?)', (now.timestamp(), since.timestamp(), int(manual)))
+    db.execute('DELETE FROM mac_round_tries')
+
+
+def round_state(root, db, cfg, now):
+    """这一轮每个商品的去向。按当前监测列表算，所以中途加入的商品也会补上，移出的不再计入。"""
+    row = db.execute('SELECT started,since,manual FROM mac_round WHERE id=1').fetchone()
+    if not row:
+        return None
+    started, since, manual = row
+    known = {p: (s, w, u) for p, s, w, u in db.execute('SELECT pid,state,why,updated FROM mac_skus')}
+    tries = dict(db.execute('SELECT pid,n FROM mac_round_tries'))
+    out = dict(started=started, manual=bool(manual), done=[], waiting=[], gone=[], failed=[], retry=[], todo=[], fresh=0)
+    for pid in sorted(watched(root) | set(cfg.fixed), key=lambda p: (known[p][2] if p in known else 0, p)):
+        state, why, updated = known.get(pid, ('', '', 0))
+        if state in (WAITING, '待采'):
+            kind = 'waiting'
+        elif updated < since or not state:
+            kind = 'todo'
+        elif state == '完成':
+            kind = 'done'
+            out['fresh'] += updated >= started
+        elif why == '商品不存在':
+            kind = 'gone'
+        elif tries.get(pid, 0) >= RETRIES:
+            kind = 'failed'
+        else:
+            kind = 'retry'
+        out[kind].append(pid)
+    out['ready'] = [p for p in out['retry'] if now.timestamp()-known[p][2] >= RETRY_AFTER]
+    return out
+
+
+def round_summary(state, now):
+    """页面显示用：各项数量和按本轮实际速度估算的完成时间。"""
+    if not state:
+        return None
+    sizes = {k: len(state[k]) for k in ('done', 'gone', 'failed')}
+    left = len(state['waiting'])+len(state['todo'])+len(state['retry'])
+    passed = now.timestamp()-state['started']
+    eta = now.timestamp()+passed/state['fresh']*left if left and state['fresh'] >= 10 else 0
+    return dict(sizes, started=state['started'], left=left, total=left+sum(sizes.values()), eta=eta,
+                missed=state['failed']+state['gone'], late=eta > state['started']+86400)
+
+
+def advance(root, db, cfg, now):
+    """把这一轮还没下单和该补采的商品排进队列。"""
+    state = round_state(root, db, cfg, now)
+    if not state or not cfg.full or not (cfg.enabled or state['manual']) or now.timestamp()-state['started'] > 86400:
+        return 0
+    for pid in state['ready']:
+        db.execute('INSERT INTO mac_round_tries VALUES(?,1) ON CONFLICT(pid) DO UPDATE SET n=n+1', (pid,))
+    return enqueue(db, state['todo']+state['ready'], '定时')
+
+
 def choose(root, db, cfg):
     """返回 (本次要采的编号, 符合标准的总数)。久未定向采集的优先，其次评论多的。"""
     history = {p: (s, w, u) for p, s, w, u in db.execute('SELECT pid,state,why,updated FROM mac_skus')}
@@ -128,12 +203,7 @@ def choose(root, db, cfg):
     if cfg.source != 'none':
         members = None
         if cfg.source == 'watch':
-            members = set()
-            if (root/'data.db').exists():
-                with closing(sqlite3.connect((root/'data.db').as_uri()+'?mode=ro', uri=True)) as main:
-                    if main.execute("SELECT 1 FROM sqlite_master WHERE name='competitor_focus_plans'").fetchone():
-                        row = main.execute('SELECT members FROM competitor_focus_plans WHERE id=1').fetchone()
-                        members = set(json.loads(row[0])) if row else set()
+            members = watched(root)
         latest = {}
         for record in product_catalog.observations(root, 'hd', DEFAULT):
             item = product_catalog.product(*record)
@@ -167,6 +237,18 @@ def run_due(connect, root, now):
     """Mac 来同步时顺带检查定时。筛选失败只记说明，下次同步再试，不影响同步本身。"""
     with closing(connect()) as db, db:
         cfg, last_day, _ = directed(db)
+        if cfg.full:
+            try:
+                if due(cfg.model_copy(update=dict(every=1)), last_day, now) and db.execute(
+                        'UPDATE mac_directed SET last_day=? WHERE id=1 AND last_day=?', (str(now.date()), last_day)).rowcount:
+                    start_round(db, now, False)
+                advance(root, db, cfg, now)
+            except (sqlite3.Error, ValueError, TypeError) as exc:
+                db.rollback()
+                db.execute('UPDATE mac_directed SET note=? WHERE id=1', (f'{now:%m-%d %H:%M} 读取监测列表失败，稍后重试：{type(exc).__name__}',))
+            else:
+                db.execute("UPDATE mac_directed SET note='' WHERE id=1 AND note<>''")
+            return
         if not due(cfg, last_day, now):
             return
         try:
@@ -194,7 +276,12 @@ def install_admin(app, folder, admin):
                 ORDER BY state NOT IN ('待领取','待采'),updated DESC,rowid LIMIT 300""").fetchall()
             saved = settings(db)
             cfg, _, note = directed(db)
-            return dict(directed=cfg, directed_note=note, saved=bool(saved), settings=saved or Settings(), status=json.loads(state[0]) if state else None,
+            now = datetime.now()
+            try:
+                lap = round_summary(round_state(folder.parent, db, cfg, now), now) if cfg.full else None
+            except (sqlite3.Error, ValueError, TypeError):
+                lap = None
+            return dict(round=lap, directed=cfg, directed_note=note, saved=bool(saved), settings=saved or Settings(), status=json.loads(state[0]) if state else None,
                         synced=state[1] if state else None,
                         skus=[dict(zip(('pid','state','why','actor','added','updated'), r)) for r in rows])
 
@@ -221,7 +308,7 @@ def install_admin(app, folder, admin):
     @app.post('/team/mac-collect/directed')
     def save_directed(req: Request, data: Directed):
         actor = admin(req)
-        if data.enabled and data.source == 'none' and not data.fixed:
+        if data.enabled and not data.full and data.source == 'none' and not data.fixed:
             raise HTTPException(400, '只采指定编号时，请先填写编号')
         with closing(connect()) as db, db:
             db.execute("""INSERT INTO mac_directed(id,body,actor,updated) VALUES(1,?,?,?)
@@ -232,6 +319,9 @@ def install_admin(app, folder, admin):
     @app.post('/team/mac-collect/preview')
     def preview(req: Request, data: Directed):
         admin(req)
+        if data.full:
+            n = len(watched(folder.parent) | set(data.fixed))
+            return dict(total=n, count=n)
         with closing(connect()) as db:
             pids, total = choose(folder.parent, db, data)
         return dict(total=total, count=len(pids))
@@ -240,6 +330,16 @@ def install_admin(app, folder, admin):
     def run_now(req: Request, data: Directed):
         """按页面上的标准立即下单一次，不改定时。"""
         actor = admin(req)
+        if data.full:
+            if not watched(folder.parent) | set(data.fixed):
+                raise HTTPException(400, '重点监测列表里还没有商品')
+            now = datetime.now()
+            with closing(connect()) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                start_round(db, now, True)
+                added = advance(folder.parent, db, data, now)
+                left = round_summary(round_state(folder.parent, db, data, now), now)['left']
+            return dict(added=added, skipped=left-added)
         with closing(connect()) as db, db:
             pids, _ = choose(folder.parent, db, data)
             if not pids:
@@ -274,5 +374,5 @@ def install_bridge(app, connect, folder):
                                (r.id, r.ticket, r.state, r.why, now, now))
             db.execute('INSERT OR REPLACE INTO mac_collect_state VALUES(1,?,?)', (data.status.model_dump_json(), now))
             saved = settings(db)
-            fresh = db.execute('SELECT pid,ticket FROM mac_skus WHERE state=? ORDER BY added,rowid LIMIT 200', (WAITING,)).fetchall()
-        return dict(settings=saved, skus=[dict(id=p, ticket=t) for p, t in fresh])
+            fresh = db.execute('SELECT pid,ticket,actor FROM mac_skus WHERE state=? ORDER BY added,rowid LIMIT 200', (WAITING,)).fetchall()
+        return dict(settings=saved, skus=[dict(id=p, ticket=t, first=a != '定时') for p, t, a in fresh])

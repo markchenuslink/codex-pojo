@@ -18,6 +18,23 @@ from mac.bridge_check import run
 
 
 class BridgeTest(unittest.TestCase):
+    def test_background_start(self):
+        """无窗口启动时输出进日志；端口已有人听时能看出来。"""
+        with tempfile.TemporaryDirectory() as folder, patch.object(node_bridge,'STATE',Path(folder)), \
+                patch('sys.stdout',None), patch('sys.stderr',None):
+            node_bridge.background_log()
+            import sys
+            print('started')
+            uvicorn.Config(None).configure_logging()
+            sys.stdout.close()
+            self.assertIn('started',(Path(folder)/'bridge.log').read_text(encoding='utf8'))
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0))
+            port=sock.getsockname()[1]
+            self.assertFalse(node_bridge.occupied('127.0.0.1',port))
+            sock.listen()
+            self.assertTrue(node_bridge.occupied('127.0.0.1',port))
+
     def test_protocol(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict('os.environ',{'POJO_NODE_TOKEN':''}):
             state = Path(folder)

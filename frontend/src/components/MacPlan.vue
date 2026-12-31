@@ -58,7 +58,7 @@ onUnmounted(()=>clearInterval(timer))
       <span class="health">{{online?'采集程序在线':beat?'采集程序心跳过期':'等待 Mac 采集程序连接'}}</span>
       <el-button link type="primary" @click="refresh">刷新状态</el-button>
     </div>
-    <p class="hint">每日列表按 Windows 时间执行一次；尺寸轮换每小时自动翻几页。两项共用 Mac 每小时额度，与 Windows 采集互不影响。</p>
+    <p class="hint">每日列表按 Windows 时间执行一次；尺寸轮换每小时自动翻几页。Mac 同一时间只采一项，与 Windows 采集互不影响。</p>
     <div class="part"><el-switch v-model="plan.enabled" active-text="每日列表"/><small>{{online?(pending?'等待 Mac 领取（5 分钟有效）':running?'Mac 已领取，等待回传':note):'请在 Mac 启动计划客户端'}}</small></div>
     <div class="fields">
       <label>每日目标（件）<el-input-number v-model="plan.quantity" aria-label="Mac 每日目标" :min="1" :max="1000" :precision="0" controls-position="right"/></label>
@@ -66,7 +66,7 @@ onUnmounted(()=>clearInterval(timer))
       <label>每次最长（分钟）<el-input-number v-model="plan.minutes" aria-label="Mac 最长时长" :min="1" :max="180" :precision="0" controls-position="right"/></label>
       <el-checkbox v-model="plan.only_new">仅采新品</el-checkbox>
     </div>
-    <div class="part"><el-switch v-model="rotation.rotate" active-text="尺寸轮换"/><small v-if="mac">下一页 {{mac.next}} · 本小时剩余 {{mac.left}}/{{mac.hourly}} 页</small></div>
+    <div class="part"><el-switch v-model="rotation.rotate" active-text="尺寸轮换"/><small v-if="mac">下一页 {{mac.next}}<template v-if="mac.hourly<99"> · 本小时剩余 {{mac.left}}/{{mac.hourly}} 页</template></small></div>
     <div class="fields">
       <label>轮换尺寸（英寸）<el-select v-model="rotation.sizes" aria-label="轮换尺寸" multiple collapse-tags placeholder="至少选一个"><el-option v-for="n in widths" :key="n" :value="n" :label="String(n)"/></el-select></label>
       <label>每小时页数<el-input-number v-model="rotation.pages" aria-label="每小时页数" :min="1" :max="3" :precision="0" controls-position="right"/></label>

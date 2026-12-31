@@ -129,9 +129,29 @@ def create(state, peer):
     return app
 
 
+def background_log():
+    """由计划任务用 pythonw 启动时没有窗口，输出写到 .team/bridge.log。"""
+    import sys
+    if sys.stdout is None:
+        path = STATE/'bridge.log'
+        big = path.exists() and path.stat().st_size > 1_000_000
+        sys.stdout = sys.stderr = path.open('w' if big else 'a', encoding='utf8', buffering=1)
+
+
+def occupied(host, port=PORT):
+    import socket
+    with socket.socket() as sock:
+        sock.settimeout(2)
+        return sock.connect_ex((host, port)) == 0
+
+
 if __name__=='__main__':
     import json
+    background_log()
     host = (STATE/'bridge-host.txt').read_text().strip()
+    if occupied(host):    # 计划任务每分钟检查一次，已在运行就直接结束
+        raise SystemExit(0)
+    print(time.strftime('%m-%d %H:%M:%S'), 'node_bridge 启动', flush=True)
     peer = json.loads((STATE/'nodes.json').read_text(encoding='utf-8-sig'))['mac-mini']['ip']
     cert,key = certificate(host)
     uvicorn.run(create(STATE,peer),host=host,port=PORT,ssl_certfile=cert,ssl_keyfile=key,

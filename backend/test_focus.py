@@ -1,6 +1,11 @@
 import json
+import sqlite3
+import tempfile
+import time
 import unittest
-from datetime import date, timedelta
+from contextlib import closing
+from pathlib import Path
+from datetime import date, datetime, timedelta
 from unittest.mock import patch, Mock
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -37,6 +42,8 @@ class FocusTest(unittest.TestCase):
         self.addCleanup(engine.dispose)
         c.Base.metadata.create_all(engine)
         self.sessions = sessionmaker(engine,expire_on_commit=False)
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(f,'BRIDGE',Path(folder)/'bridge.db'))
         mock = patch.object(c,'SessionLocal',self.sessions)
         mock.start()
         self.addCleanup(mock.stop)
@@ -53,6 +60,46 @@ class FocusTest(unittest.TestCase):
             db.add(row)
             db.commit()
             return row.id
+
+    def mac(self,ref,stamp,*rows,mode='sku',**extra):
+        body = dict(mode=mode,category='bathroom-vanities',collected_at=stamp.astimezone().isoformat(),
+                    records=[dict(dict(id=str(n),url='https://www.homedepot.com/p/test/'+str(n),title='Mac title',brand=None,
+                                  price=500,rating=4.6,reviews=reviews,image='https://images.thdstatic.com/a.jpg'),**extra) for n,reviews in rows])
+        with closing(sqlite3.connect(f.BRIDGE)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS hd_trials(ref TEXT PRIMARY KEY,received REAL,payload BLOB)')
+            db.execute('INSERT INTO hd_trials VALUES(?,?,?)',(ref,time.time(),json.dumps(body).encode()))
+
+    def test_mac_pages_join_daily_trend(self):
+        self.capture(self.product(1,3),self.product(2,3))
+        f.update('add','1')
+        f.update('add','2')
+        noon = lambda ago:datetime.combine(date.today()-timedelta(days=ago),datetime.min.time())+timedelta(hours=1)
+        for ago in (2,1): self.mac(f'hd-sku-{ago}',noon(ago),(1,40-ago),(999,5))
+        self.mac('hd-sku-late',datetime.now()+timedelta(days=2),(1,40))                 # Mac 时钟偏快，按到达时间算今天
+        self.mac('hd-sku-bad',noon(1),(2,30),price=None)
+        self.mac('hd-sku-zero',noon(1),(2,30),rating=0)
+        self.mac('hd-sku-text',noon(1),(2,30),price='500')
+        self.mac('hd-plugin-1',noon(1),(2,30),mode='plugin')
+        with closing(sqlite3.connect(f.BRIDGE)) as db, db:
+            db.execute('INSERT INTO hd_trials VALUES(?,?,?)',('hd-sku-broken',time.time(),b'{'))
+        rows = {r['product_id']:r for r in f.report()['watched']}
+        self.assertEqual((rows['1']['days'],rows['1']['delta'],rows['1']['today'],rows['1']['price']),(3,2,True,500))
+        self.assertEqual(rows['2']['days'],0)
+        self.assertEqual([p['source'] for p in f.focus_history('1')],[f.MAC]*3)
+        with self.sessions() as db:
+            latest,history = f.catalog(db)
+            self.assertNotIn('999',latest)                                               # 本机没见过的商品不进入候选
+            self.assertNotIn('999',history)
+            cp = dict(day=str(date.today()))
+            f.plan_details(db,cp)
+            self.assertEqual((cp['pending'],cp['measured']),(['2'],1))                   # Mac 今天采过的，Windows 不再重复打开
+        early = dict(self.product(1,1,77,f.SOURCE),captured_at=noon(1).replace(hour=0).astimezone().isoformat())
+        late = dict(self.product(1,2,66,f.SOURCE),captured_at=noon(2).replace(hour=5).astimezone().isoformat())
+        self.capture(early,late)
+        with self.sessions() as db: history = f.catalog(db)[1]['1']
+        self.assertEqual([history[date.today()-timedelta(days=n)]['reviews'] for n in (2,1)],[66,39])   # 同一天取较新的
+        f.BRIDGE.write_bytes(b'not a database')
+        self.assertEqual({r['product_id'] for r in f.report()['watched']},{'1','2'})
 
     def test_ranking_fill_and_exclusion(self):
         self.capture(self.product(1),self.product(2,reviews=200),self.product(3,reviews=5))
